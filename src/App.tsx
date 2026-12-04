@@ -26,7 +26,6 @@ import {
   Hand,
   X,
   ShieldCheck,
-  Trash2,
   MessageSquare,
 } from 'lucide-react';
 import { AsciiPortraitCanvas } from './components/AsciiPortraitCanvas';
@@ -50,28 +49,15 @@ import {
   PhoneTiltTracker,
   inspectVideoTrackFacing,
 } from './utils/gazeController';
+import {
+  PreprocessedPortraitBuffers,
+  preprocessStaticPortrait,
+} from './utils/portraitPreprocessor';
 import { validateAndDecodeImageFile, validateVideoFile } from './utils/securityConfig';
 import portraitChiaroscuroUrl from './assets/images/studio_portrait_chiaroscuro_1796294056195.jpg';
-import portraitSculpturalUrl from './assets/images/sculptural_portrait_profile_1796294059493.jpg';
 
-interface SamplePortrait {
-  id: string;
-  label: string;
-  src: string;
-}
-
-const SAMPLE_PORTRAITS: SamplePortrait[] = [
-  {
-    id: 'chiaroscuro_study',
-    label: 'Portrait I',
-    src: portraitChiaroscuroUrl,
-  },
-  {
-    id: 'sculptural_study',
-    label: 'Portrait II',
-    src: portraitSculpturalUrl,
-  },
-];
+const DEFAULT_SAMPLE_ID = 'chiaroscuro_study';
+const DEFAULT_SAMPLE_URL = portraitChiaroscuroUrl;
 
 const DEFAULT_SETTINGS: EngineSettings = {
   characterSize: 6.5,
@@ -111,9 +97,11 @@ export default function App() {
   const [sourceMode, setSourceMode] = useState<SourceMode>('portrait');
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [settings, setSettings] = useState<EngineSettings>(DEFAULT_SETTINGS);
-  const [activeSampleId, setActiveSampleId] = useState<string>(SAMPLE_PORTRAITS[0].id);
+  const [activeSampleId, setActiveSampleId] = useState<string>(DEFAULT_SAMPLE_ID);
 
   const [imageSource, setImageSource] = useState<HTMLImageElement | HTMLCanvasElement | null>(null);
+  const [preprocessedBuffers, setPreprocessedBuffers] =
+    useState<PreprocessedPortraitBuffers | null>(null);
   const [videoElement, setVideoElement] = useState<HTMLVideoElement | null>(null);
 
   // Desktop right sidebar vs Mobile bottom sheet drawers
@@ -168,6 +156,7 @@ export default function App() {
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const portraitLoadReqIdRef = useRef<number>(0);
+  const photoUploadJobIdRef = useRef<number>(0);
   const sampleImageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const proceduralFallbackRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -239,15 +228,16 @@ export default function App() {
     showBriefNotice('Camera access stopped.');
   }, [showBriefNotice]);
 
-  // Load a still portrait photograph from a verified internal asset URL and atomically update activeSampleId + imageSource
+  // Load the default studio sample portrait for first-time visitors or when stopping a live camera mirror
   const loadPortraitFromAssetUrl = useCallback(
-    (url: string, sampleId: string = SAMPLE_PORTRAITS[0].id) => {
+    (url: string = DEFAULT_SAMPLE_URL, sampleId: string = DEFAULT_SAMPLE_ID) => {
       const reqId = ++portraitLoadReqIdRef.current;
       stopMediaSourceStreams();
       setStatusError(null);
 
       const cached = sampleImageCacheRef.current.get(url);
       if (cached && cached.complete && cached.naturalWidth > 0) {
+        setPreprocessedBuffers(null);
         setActiveSampleId(sampleId);
         setImageSource(cached);
         setSourceMode('portrait');
@@ -261,6 +251,7 @@ export default function App() {
       img.onload = () => {
         sampleImageCacheRef.current.set(url, img);
         if (reqId !== portraitLoadReqIdRef.current) return;
+        setPreprocessedBuffers(null);
         setActiveSampleId(sampleId);
         setImageSource(img);
         setSourceMode('portrait');
@@ -272,6 +263,7 @@ export default function App() {
         if (!proceduralFallbackRef.current) {
           proceduralFallbackRef.current = createProceduralFallbackPortrait();
         }
+        setPreprocessedBuffers(null);
         setActiveSampleId(sampleId);
         setImageSource(proceduralFallbackRef.current);
         setSourceMode('portrait');
@@ -283,24 +275,18 @@ export default function App() {
     [stopMediaSourceStreams]
   );
 
-  // Handle Portrait I / Portrait II selection without any page navigation, reload, or settings reset
-  const handleSelectSamplePortrait = useCallback(
-    (sample: SamplePortrait, e?: React.MouseEvent) => {
-      if (e) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-      if (
-        sourceMode === 'portrait' &&
-        activeSampleId === sample.id &&
-        imageSource !== null
-      ) {
-        return;
-      }
-      loadPortraitFromAssetUrl(sample.src, sample.id);
-    },
-    [sourceMode, activeSampleId, imageSource, loadPortraitFromAssetUrl]
-  );
+  // Open the media selection interface to create another portrait while keeping the current portrait visible
+  const handleCreateAnotherPortrait = useCallback((e?: React.MouseEvent) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    setStatusError(null);
+    if (photoInputRef.current) {
+      photoInputRef.current.value = '';
+      photoInputRef.current.click();
+    }
+  }, []);
 
   // Stop all active camera usage (whether Live Eye Tracking or Live Camera Mirror)
   const handleStopAllCameras = useCallback(() => {
@@ -313,60 +299,23 @@ export default function App() {
       }));
     }
     if (sourceMode === 'webcam') {
-      loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src, SAMPLE_PORTRAITS[0].id);
+      loadPortraitFromAssetUrl(DEFAULT_SAMPLE_URL, DEFAULT_SAMPLE_ID);
     }
     showBriefNotice('Camera stopped.');
   }, [isCameraTrackingActive, sourceMode, loadPortraitFromAssetUrl, showBriefNotice]);
 
-  // Clear Portrait: safely release custom user photo/video, stop active cameras, and restore default sample portrait without ever blanking the UI
-  const handleClearPortrait = useCallback(
-    (e?: React.MouseEvent) => {
-      if (e) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-
-      stopMediaSourceStreams();
-      if (isCameraTrackingActive) {
-        cameraTrackerRef.current.stop();
-        setIsCameraTrackingActive(false);
-        setSettings((prev) => ({
-          ...prev,
-          trackingMode: prev.trackingMode === 'camera' ? 'auto' : prev.trackingMode,
-        }));
-      }
-
-      const defaultSample = SAMPLE_PORTRAITS[0];
-
-      setStatusError(null);
-      setIsPreparingPortrait(false);
-      setHideUI(false);
-
-      if (photoInputRef.current) photoInputRef.current.value = '';
-      if (videoInputRef.current) videoInputRef.current.value = '';
-
-      loadPortraitFromAssetUrl(defaultSample.src, defaultSample.id);
-
-      setActiveMobileSheet(null);
-      showBriefNotice('Portrait cleared. Restored default studio portrait.');
-    },
-    [stopMediaSourceStreams, isCameraTrackingActive, loadPortraitFromAssetUrl, showBriefNotice]
-  );
-
-  // Preload both built-in studio sample portraits on startup and clean up all hardware streams on unmount
+  // Preload the default built-in studio sample portrait on startup and clean up all hardware streams on unmount
   useEffect(() => {
-    for (const sample of SAMPLE_PORTRAITS) {
-      if (!sampleImageCacheRef.current.has(sample.src)) {
-        const preloadImg = new Image();
-        preloadImg.crossOrigin = 'anonymous';
-        preloadImg.onload = () => {
-          sampleImageCacheRef.current.set(sample.src, preloadImg);
-        };
-        preloadImg.src = sample.src;
-      }
+    if (!sampleImageCacheRef.current.has(DEFAULT_SAMPLE_URL)) {
+      const preloadImg = new Image();
+      preloadImg.crossOrigin = 'anonymous';
+      preloadImg.onload = () => {
+        sampleImageCacheRef.current.set(DEFAULT_SAMPLE_URL, preloadImg);
+      };
+      preloadImg.src = DEFAULT_SAMPLE_URL;
     }
 
-    loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src, SAMPLE_PORTRAITS[0].id);
+    loadPortraitFromAssetUrl(DEFAULT_SAMPLE_URL, DEFAULT_SAMPLE_ID);
     const camTracker = cameraTrackerRef.current;
     const tiltTracker = tiltTrackerRef.current;
     return () => {
@@ -388,7 +337,7 @@ export default function App() {
           setIsCameraTrackingActive(false);
         }
         if (sourceMode === 'webcam') {
-          loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src, SAMPLE_PORTRAITS[0].id);
+          loadPortraitFromAssetUrl(DEFAULT_SAMPLE_URL, DEFAULT_SAMPLE_ID);
         }
       }
     };
@@ -561,55 +510,99 @@ export default function App() {
     }));
   };
 
-  // Secure Local Photo Selection (validates size <= 20MB, magic bytes, decodes & downscales locally)
+  // Secure Local Photo Selection (validates size <= 20MB, magic bytes, decodes & preprocesses locally before replacing active portrait)
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
+    // If user cancels file selection, keep existing portrait unchanged
     if (!file) return;
 
+    const uploadJobId = ++photoUploadJobIdRef.current;
     setStatusError(null);
-    const result = await validateAndDecodeImageFile(file);
-    if (!result.ok) {
-      setStatusError(result.error);
-      return;
+    setIsPreparingPortrait(true);
+
+    try {
+      const result = await validateAndDecodeImageFile(file);
+      if (uploadJobId !== photoUploadJobIdRef.current) return;
+
+      if (!result.ok) {
+        setIsPreparingPortrait(false);
+        setStatusError(result.error);
+        return;
+      }
+
+      const buffers = await preprocessStaticPortrait(
+        result.canvas,
+        360,
+        460,
+        'custom_photo'
+      );
+      if (uploadJobId !== photoUploadJobIdRef.current) return;
+
+      // Verify the processed buffer contains valid non-blank portrait luminance so the screen never turns black
+      let maxLum = 0;
+      for (let i = 0; i < buffers.enhancedLum.length; i += 16) {
+        if (buffers.enhancedLum[i] > maxLum) {
+          maxLum = buffers.enhancedLum[i];
+        }
+      }
+
+      if (!buffers.framedRgba || buffers.framedRgba.length === 0 || maxLum <= 0.01) {
+        setIsPreparingPortrait(false);
+        setStatusError(
+          'Could not process a visible portrait from that photograph. Your existing portrait has been kept.'
+        );
+        return;
+      }
+
+      // Replace the existing portrait ONLY after the new portrait has been successfully processed
+      stopMediaSourceStreams();
+
+      setSettings((prev) => ({
+        ...prev,
+        autoEnhance: true,
+      }));
+      setPreprocessedBuffers(buffers);
+      setActiveSampleId('custom_photo');
+      setImageSource(result.canvas);
+      setSourceMode('portrait');
+      setIsPlaying(true);
+      setIsPreparingPortrait(false);
+      setReconstructTrigger((n) => n + 1);
+      setActiveMobileSheet(null);
+      showBriefNotice('Portrait enhanced & isolated locally on your device.');
+    } catch {
+      if (uploadJobId !== photoUploadJobIdRef.current) return;
+      setIsPreparingPortrait(false);
+      setStatusError(
+        'Unable to process the selected photograph. Your current portrait has been retained.'
+      );
     }
-
-    stopMediaSourceStreams();
-
-    // Ensure Auto Enhance is enabled by default for newly selected photographs
-    setSettings((prev) => ({
-      ...prev,
-      autoEnhance: true,
-    }));
-    setActiveSampleId('custom_photo');
-    setImageSource(result.canvas);
-    setSourceMode('portrait');
-    setIsPlaying(true);
-    setReconstructTrigger((n) => n + 1);
-    setActiveMobileSheet(null);
-    showBriefNotice('Portrait enhanced & isolated locally on your device.');
   };
 
-  // Secure Local Video Selection (validates size <= 100MB, MP4/WebM magic bytes, and decoded dimensions)
+  // Secure Local Video Selection (validates size <= 100MB, MP4/WebM magic bytes, and decoded dimensions while keeping current portrait visible on error)
   const handleVideoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
 
     setStatusError(null);
+    setIsPreparingPortrait(true);
     const validation = await validateVideoFile(file);
     if (!validation.ok) {
+      setIsPreparingPortrait(false);
       setStatusError(validation.error);
       return;
     }
 
-    stopMediaSourceStreams();
-
     const vid = hiddenVideoRef.current;
     if (!vid) {
+      setIsPreparingPortrait(false);
       URL.revokeObjectURL(validation.objectUrl);
       return;
     }
+
+    stopMediaSourceStreams();
 
     activeVideoObjectUrlRef.current = validation.objectUrl;
     vid.srcObject = null;
@@ -621,6 +614,8 @@ export default function App() {
     vid.onloadeddata = () => {
       if (vid.videoWidth > 4096 || vid.videoHeight > 4096) {
         stopMediaSourceStreams();
+        setIsPreparingPortrait(false);
+        setSourceMode('portrait');
         setStatusError('Video resolution exceeds safe 4K (4096px) browser decoding limit.');
         return;
       }
@@ -631,17 +626,22 @@ export default function App() {
           setSourceMode('video');
           setActiveSampleId('custom_video');
           setIsPlaying(true);
+          setIsPreparingPortrait(false);
           setReconstructTrigger((n) => n + 1);
           setActiveMobileSheet(null);
           showBriefNotice('Video loaded locally on your device.');
         })
         .catch(() => {
+          setIsPreparingPortrait(false);
+          setSourceMode('portrait');
           setStatusError('Video playback was blocked by the browser.');
         });
     };
 
     vid.onerror = () => {
       stopMediaSourceStreams();
+      setIsPreparingPortrait(false);
+      setSourceMode('portrait');
       setStatusError('Corrupted or unsupported video stream. Please choose a valid MP4 or WebM file.');
     };
   };
@@ -691,7 +691,7 @@ export default function App() {
 
         videoTrack.onended = () => {
           stopMediaSourceStreams();
-          loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src, SAMPLE_PORTRAITS[0].id);
+          loadPortraitFromAssetUrl(DEFAULT_SAMPLE_URL, DEFAULT_SAMPLE_ID);
           showBriefNotice('Camera stream ended.');
         };
       }
@@ -866,12 +866,12 @@ export default function App() {
 
       {/* =====================================================================
           TOP NAVIGATION BAR (Responsive Desktop & Compact Mobile Header)
-          Non-overlapping flex-wrap layout keeps Portrait I & Portrait II always visible and clickable
+          Clean, non-overlapping layout with zero sample portrait switcher buttons
           ===================================================================== */}
       {!hideUI && (
         <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3.5 md:px-5 py-2.5 border-b border-zinc-900 bg-black/95 backdrop-blur-md z-30 shrink-0">
-          {/* Left: Application Name & Dedicated Sample Portrait Switcher */}
-          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0 relative z-20">
+          {/* Left: Application Name & Active Camera Indicator */}
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={(e) => {
@@ -883,29 +883,6 @@ export default function App() {
               Living Portrait AI
             </button>
 
-            {/* Sample Portrait Switcher — Dedicated non-shrinking pill group, always visible & clickable on desktop and mobile */}
-            <div
-              role="group"
-              aria-label="Sample portraits"
-              className="flex items-center gap-1 p-0.5 bg-zinc-950 border border-zinc-800/90 rounded-lg text-xs shrink-0 relative z-20"
-            >
-              {SAMPLE_PORTRAITS.map((sample) => (
-                <button
-                  key={sample.id}
-                  type="button"
-                  onClick={(e) => handleSelectSamplePortrait(sample, e)}
-                  aria-pressed={sourceMode === 'portrait' && activeSampleId === sample.id}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    sourceMode === 'portrait' && activeSampleId === sample.id
-                      ? 'bg-white text-black'
-                      : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  {sample.label}
-                </button>
-              ))}
-            </div>
-
             {/* Visible Camera Active Indicator when camera is running */}
             {isAnyCameraActive && (
               <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-[11px] font-mono text-white whitespace-nowrap shrink-0">
@@ -914,8 +891,16 @@ export default function App() {
             )}
           </div>
 
-          {/* Mobile Compact Quick Actions (Play/Pause & Stop Camera if active) */}
+          {/* Mobile Compact Quick Actions (Create Another Portrait, Play/Pause & Stop Camera if active) */}
           <div className="flex md:hidden items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleCreateAnotherPortrait}
+              className="min-h-[36px] px-2.5 py-1 text-[11px] font-medium rounded-lg bg-white text-black hover:bg-zinc-200 transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Upload className="w-3 h-3" />
+              <span>Create Another Portrait</span>
+            </button>
             {isAnyCameraActive && (
               <button
                 type="button"
@@ -935,19 +920,15 @@ export default function App() {
             </button>
           </div>
 
-          {/* Desktop Action Toolbar (Wraps cleanly without overlapping Sample Portrait Switcher) */}
-          <div className="hidden md:flex flex-wrap items-center justify-end gap-1.5 lg:gap-2 relative z-10">
+          {/* Desktop Action Toolbar */}
+          <div className="hidden md:flex flex-wrap items-center justify-end gap-1.5 lg:gap-2">
             <button
               type="button"
-              onClick={() => photoInputRef.current?.click()}
-              className={`px-2.5 lg:px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
-                sourceMode === 'portrait' && activeSampleId === 'custom_photo'
-                  ? 'bg-white text-black border-white'
-                  : 'bg-zinc-950 text-zinc-200 border-zinc-800 hover:border-zinc-600 hover:text-white'
-              }`}
+              onClick={handleCreateAnotherPortrait}
+              className="px-3 py-1.5 text-xs font-medium rounded bg-white text-black border border-white hover:bg-zinc-200 transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Upload className="w-3.5 h-3.5" />
-              Choose Photo
+              Create Another Portrait
             </button>
 
             <button
@@ -1056,6 +1037,7 @@ export default function App() {
               isPlaying={isPlaying}
               settings={settings}
               imageSource={imageSource}
+              preprocessedBuffers={preprocessedBuffers}
               videoElement={videoElement}
               cameraTracker={cameraTrackerRef.current}
               tiltTracker={tiltTrackerRef.current}
@@ -1132,23 +1114,26 @@ export default function App() {
             )}
           </div>
 
-          {/* Dedicated Non-Overlapping Website Footer Bar (Private by Design, Privacy Policy & Feedback) */}
+          {/* Dedicated Non-Overlapping Privacy & Footer Section (Normal Flex Flow, Never Overlaps Interactive Controls) */}
           {!hideUI && (
             <footer
               aria-label="Site footer"
-              className="shrink-0 border-t border-zinc-900 bg-black/95 px-3.5 md:px-5 py-1.5 z-20 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-zinc-400"
+              className="shrink-0 border-t border-zinc-900 bg-zinc-950 px-4 md:px-5 py-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-[11px] text-zinc-400"
             >
               <button
                 type="button"
                 onClick={() => setIsPrivacyModalOpen(true)}
                 title="Your photos stay on your device. No cloud uploads. No photo storage."
-                className="inline-flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 text-zinc-300 hover:text-white transition-colors cursor-pointer text-left"
               >
-                <ShieldCheck className="w-3.5 h-3.5 text-zinc-300 shrink-0" />
-                <span>Private by design — 100% local browser processing</span>
+                <ShieldCheck className="w-3.5 h-3.5 text-zinc-200 shrink-0" />
+                <span className="font-medium text-white">Private by Design</span>
+                <span className="hidden sm:inline text-zinc-400">
+                  — Your photos stay on your device. No cloud uploads. No photo storage.
+                </span>
               </button>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-3 shrink-0">
                 <button
                   type="button"
                   onClick={() => setIsPrivacyModalOpen(true)}
@@ -1176,19 +1161,22 @@ export default function App() {
             ===================================================================== */}
         {!hideUI && showDesktopSidebar && (
           <aside className="hidden md:flex w-80 border-l border-zinc-900 bg-zinc-950/95 p-5 flex-col gap-4 overflow-y-auto shrink-0 z-20">
-            {/* Local Privacy Assurance Block near Media Controls */}
-            <div className="p-3 rounded-xl bg-zinc-900/50 border border-zinc-800/80 flex flex-col gap-1.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-xs font-medium text-white">
+            {/* Dedicated Non-Overlapping Private by Design Section */}
+            <section
+              aria-label="Private by Design"
+              className="p-3.5 rounded-xl bg-zinc-900/50 border border-zinc-800/80 flex flex-col gap-1.5 shrink-0"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
                   <ShieldCheck className="w-3.5 h-3.5 text-zinc-200 shrink-0" />
-                  <span>Private by design</span>
+                  <span>Private by Design</span>
                 </div>
-                <span className="text-[10px] font-mono text-zinc-500">JPG, PNG, WEBP · ≤20 MB</span>
+                <span className="text-[10px] font-mono text-zinc-400">JPG, PNG, WEBP · ≤20 MB</span>
               </div>
               <p className="text-[11px] text-zinc-400 leading-relaxed">
                 Your photos stay on your device. No cloud uploads. No photo storage.
               </p>
-            </div>
+            </section>
 
             {/* Segmented Tab Switcher: Eye Tracking vs Portrait Appearance */}
             <div className="grid grid-cols-2 gap-1 p-1 bg-zinc-900 rounded-lg border border-zinc-800">
@@ -1627,28 +1615,25 @@ export default function App() {
               </div>
             )}
 
-            {/* Bottom Actions: Clear Portrait, Export PNG & Privacy Policy Link */}
+            {/* Bottom Actions: Create Another Portrait, Export PNG & Privacy Policy Link */}
             <div className="mt-auto pt-3 border-t border-zinc-900 flex flex-col gap-2">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={handleClearPortrait}
-                  title="Release selected media and restore sample portrait"
-                  className="py-2 px-2.5 text-xs font-medium text-zinc-300 bg-zinc-900 hover:bg-zinc-800 hover:text-white border border-zinc-800 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Clear Portrait
-                </button>
+              <button
+                type="button"
+                onClick={handleCreateAnotherPortrait}
+                className="w-full py-2.5 px-3 text-xs font-medium text-black bg-white hover:bg-zinc-200 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                Create Another Portrait
+              </button>
 
-                <button
-                  type="button"
-                  onClick={handleExportPng}
-                  className="py-2 px-2.5 text-xs font-medium text-black bg-white hover:bg-zinc-200 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Export PNG
-                </button>
-              </div>
+              <button
+                type="button"
+                onClick={handleExportPng}
+                className="w-full py-2 px-2.5 text-xs font-medium text-zinc-200 bg-zinc-900 hover:bg-zinc-800 hover:text-white border border-zinc-800 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export PNG
+              </button>
 
               <div className="pt-1 flex items-center justify-center gap-2.5 text-[11px] text-zinc-500">
                 <button
@@ -1800,38 +1785,53 @@ export default function App() {
 
             {/* Scrollable Sheet Body */}
             <div className="p-5 overflow-y-auto flex flex-col gap-5">
-              {/* SHEET 1: CHOOSE MEDIA & SAMPLE PORTRAITS */}
+              {/* SHEET 1: CHOOSE MEDIA */}
               {activeMobileSheet === 'upload' && (
                 <>
                   <p className="text-xs text-zinc-400 -mt-2">
                     Choose a photograph and transform it into living digital art.
                   </p>
 
+                  <button
+                    type="button"
+                    onClick={handleCreateAnotherPortrait}
+                    className="min-h-[48px] w-full px-3 py-2.5 text-xs font-medium rounded-xl bg-white text-black hover:bg-zinc-200 transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                    Create Another Portrait
+                  </button>
+
                   <div className="grid grid-cols-2 gap-2.5">
                     <button
                       type="button"
-                      onClick={() => photoInputRef.current?.click()}
-                      className="min-h-[48px] px-3 py-2.5 text-xs font-medium rounded-xl bg-white text-black flex items-center justify-center gap-2 cursor-pointer"
-                    >
-                      <Upload className="w-4 h-4" />
-                      Choose Photo
-                    </button>
-                    <button
-                      type="button"
                       onClick={() => videoInputRef.current?.click()}
-                      className="min-h-[48px] px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-white border border-zinc-800 flex items-center justify-center gap-2 cursor-pointer"
+                      className="min-h-[46px] px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-white border border-zinc-800 flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Film className="w-4 h-4" />
                       Choose Video
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={
+                        sourceMode === 'webcam' ? handleStopAllCameras : handleStartLiveAsciiMirror
+                      }
+                      className="min-h-[46px] px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-zinc-200 border border-zinc-800 flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      <Camera className="w-4 h-4" />
+                      {sourceMode === 'webcam' ? 'Stop Camera' : 'Live Camera'}
+                    </button>
                   </div>
 
-                  {/* Private by Design Notice */}
-                  <div className="p-3.5 rounded-xl bg-zinc-900/60 border border-zinc-800 flex flex-col gap-1.5">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5 text-xs font-medium text-white">
+                  {/* Dedicated Private by Design Section */}
+                  <section
+                    aria-label="Private by Design"
+                    className="p-3.5 rounded-xl bg-zinc-900/60 border border-zinc-800 flex flex-col gap-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
                         <ShieldCheck className="w-4 h-4 text-zinc-200 shrink-0" />
-                        <span>Private by design</span>
+                        <span>Private by Design</span>
                       </div>
                       <span className="text-[10px] font-mono text-zinc-400">
                         JPG, PNG, WEBP · Up to 20 MB
@@ -1840,60 +1840,16 @@ export default function App() {
                     <p className="text-[11px] text-zinc-400 leading-relaxed">
                       Your photos stay on your device. No cloud uploads. No photo storage.
                     </p>
-                  </div>
+                  </section>
 
                   <button
                     type="button"
-                    onClick={
-                      sourceMode === 'webcam' ? handleStopAllCameras : handleStartLiveAsciiMirror
-                    }
-                    className="min-h-[46px] w-full px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-zinc-200 border border-zinc-800 flex items-center justify-center gap-2 cursor-pointer"
+                    onClick={handleExportPng}
+                    className="min-h-[46px] w-full px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-zinc-200 border border-zinc-800 flex items-center justify-center gap-1.5 cursor-pointer"
                   >
-                    <Camera className="w-4 h-4" />
-                    {sourceMode === 'webcam' ? 'Stop Camera Mirror' : 'Live ASCII Camera Mirror'}
+                    <Download className="w-4 h-4" />
+                    Export PNG
                   </button>
-
-                  <div className="flex flex-col gap-2">
-                    <span className="text-xs text-zinc-400">Studio Sample Portraits</span>
-                    <div className="grid grid-cols-2 gap-2">
-                      {SAMPLE_PORTRAITS.map((sample) => (
-                        <button
-                          key={sample.id}
-                          type="button"
-                          onClick={(e) => {
-                            handleSelectSamplePortrait(sample, e);
-                            setActiveMobileSheet(null);
-                          }}
-                          className={`min-h-[44px] px-3 py-2 text-xs font-medium rounded-xl border transition-colors cursor-pointer ${
-                            sourceMode === 'portrait' && activeSampleId === sample.id
-                              ? 'bg-white text-black border-white'
-                              : 'bg-black text-zinc-300 border-zinc-800'
-                          }`}
-                        >
-                          {sample.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={handleClearPortrait}
-                      className="min-h-[46px] px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-zinc-300 border border-zinc-800 flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                      Clear Portrait
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportPng}
-                      className="min-h-[46px] px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-zinc-200 border border-zinc-800 flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Download className="w-4 h-4" />
-                      Export PNG
-                    </button>
-                  </div>
                 </>
               )}
 
@@ -2348,14 +2304,16 @@ export default function App() {
 
                   <div className="grid grid-cols-2 gap-2">
                     <button
-                      onClick={handleClearPortrait}
-                      className="min-h-[44px] py-2 px-3 text-xs font-medium text-zinc-300 bg-zinc-900 border border-zinc-800 rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
+                      type="button"
+                      onClick={handleCreateAnotherPortrait}
+                      className="min-h-[44px] py-2 px-3 text-xs font-medium text-black bg-white hover:bg-zinc-200 rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      Clear Portrait
+                      <Upload className="w-3.5 h-3.5" />
+                      Create Another Portrait
                     </button>
 
                     <button
+                      type="button"
                       onClick={handleResetSettings}
                       className="min-h-[44px] py-2 px-3 text-xs font-medium text-zinc-300 bg-zinc-900 border border-zinc-800 rounded-xl flex items-center justify-center gap-1.5 cursor-pointer"
                     >

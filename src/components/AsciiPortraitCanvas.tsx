@@ -33,6 +33,7 @@ interface AsciiPortraitCanvasProps {
   isPlaying: boolean;
   settings: EngineSettings;
   imageSource: HTMLImageElement | HTMLCanvasElement | null;
+  preprocessedBuffers?: PreprocessedPortraitBuffers | null;
   videoElement: HTMLVideoElement | null;
   cameraTracker: LocalCameraFaceTracker;
   tiltTracker: PhoneTiltTracker;
@@ -60,6 +61,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
   isPlaying,
   settings,
   imageSource,
+  preprocessedBuffers,
   videoElement,
   cameraTracker,
   tiltTracker,
@@ -301,11 +303,25 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
     [sourceMode, activeSampleId]
   );
 
-  // When a static photograph loads or changes, run local AI segmentation, intelligent framing & adaptive enhancement ONCE
+  // When a static photograph loads or changes, apply precomputed buffers immediately or run local AI preprocessing ONCE
   useEffect(() => {
     if (sourceMode !== 'portrait') {
       preprocessedRef.current = null;
       sourceVersionRef.current++;
+      return;
+    }
+
+    // If the parent already precomputed the portrait buffers before swapping (e.g. Create Another Portrait), apply them atomically in a single frame
+    if (preprocessedBuffers && preprocessedBuffers.framedRgba.length > 0) {
+      preprocessedRef.current = preprocessedBuffers;
+      basePixelDataRef.current = preprocessedBuffers.framedRgba;
+      landmarksRef.current = preprocessedBuffers.landmarks;
+      sourceVersionRef.current++;
+
+      const { cols, rows } = gridDimsRef.current;
+      if (cols > 0 && rows > 0) {
+        triggerReconstructionParticles(cols, rows);
+      }
       return;
     }
 
@@ -325,15 +341,18 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
     }
 
     if (!activeImg) {
-      if (!fallbackCanvasRef.current) {
-        fallbackCanvasRef.current = createProceduralFallbackPortrait();
+      // Only fall back to procedural portrait if we have no active pixel buffer yet
+      if (!basePixelDataRef.current) {
+        if (!fallbackCanvasRef.current) {
+          fallbackCanvasRef.current = createProceduralFallbackPortrait();
+        }
+        preprocessedRef.current = null;
+        cacheHighResPortraitSource(fallbackCanvasRef.current, false, true);
       }
-      preprocessedRef.current = null;
-      cacheHighResPortraitSource(fallbackCanvasRef.current, false, true);
       return;
     }
 
-    // Populate immediate synchronous buffer so there is never a blank frame while local AI preprocessing runs
+    // Populate immediate synchronous buffer so there is never a blank frame while initial sample preprocessing runs
     preprocessedRef.current = null;
     cacheHighResPortraitSource(activeImg, false, true);
 
@@ -359,8 +378,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       })
       .catch(() => {
         if (cancelled || jobId !== preprocessJobIdRef.current) return;
-        // Graceful fallback to original local rendering engine
-        preprocessedRef.current = null;
+        // Graceful fallback: retain existing local rendering buffer
         sourceVersionRef.current++;
         onProcessingStateChange?.(false);
       });
@@ -372,6 +390,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
     sourceMode,
     activeSampleId,
     imageSource,
+    preprocessedBuffers,
     cacheHighResPortraitSource,
     triggerReconstructionParticles,
     onProcessingStateChange,

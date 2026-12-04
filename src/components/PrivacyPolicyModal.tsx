@@ -90,17 +90,16 @@ export const PrivacyPolicyModal: React.FC<PrivacyPolicyModalProps> = ({ isOpen, 
 
           <section className="flex flex-col gap-1.5">
             <h3 className="text-xs font-semibold text-white">
-              4. User Controls, Temporary In-Memory Processing & Clearing Your Portrait
+              4. User Controls & Temporary In-Memory Processing
             </h3>
             <p className="text-zinc-400">
               You can customize or disable local preprocessing at any time using the{' '}
               <strong>Auto Enhance</strong> toggle and <strong>Background Mode</strong> controls
               (<em>Auto Remove</em>, <em>Original Background</em>, or <em>Dim Background</em>). You
               can stop camera access at any time using the <strong>Stop Camera</strong> button, and
-              you can select <strong>Clear Portrait</strong> at any time to release your selected
-              photograph or video, revoke active Blob URLs, clear temporary in-memory segmentation
-              and landmark buffers, and restore the built-in studio sample portrait. Closing or
-              refreshing the browser tab also releases all temporary in-memory media buffers.
+              you can select <strong>Create Another Portrait</strong> at any time to replace the
+              active portrait in memory and release previous temporary media buffers. Closing or
+              refreshing the browser tab immediately releases all temporary in-memory media buffers.
             </p>
           </section>
 

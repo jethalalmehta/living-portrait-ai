@@ -354,8 +354,8 @@ export function createDefaultLandmarks(override?: Partial<FacialLandmarks>): Fac
 }
 
 /**
- * Curated precise anatomical landmark calibrations for the built-in studio portraits
- * so eye tracking on Portrait I and Portrait II is 100% locked to the iris & palpebral fissure.
+ * Curated precise anatomical landmark calibration for the built-in default studio portrait
+ * so eye tracking is 100% locked to the iris & palpebral fissure.
  */
 export const CURATED_PORTRAIT_LANDMARKS: Record<string, Partial<FacialLandmarks>> = {
   chiaroscuro_study: {
@@ -384,33 +384,6 @@ export const CURATED_PORTRAIT_LANDMARKS: Record<string, Partial<FacialLandmarks>
     mouthCenter: { x: 0.44, y: 0.77, width: 0.26, height: 0.09 },
     chinCenter: { x: 0.45, y: 0.94 },
     faceCenter: { x: 0.46, y: 0.49, rx: 0.42, ry: 0.48 },
-  },
-  sculptural_study: {
-    // Three-quarter portrait: viewer-left eye at (0.545, 0.322), viewer-right eye at (0.705, 0.326)
-    leftEye: {
-      x: 0.545,
-      y: 0.322,
-      rx: 0.054,
-      ry: 0.027,
-      irisRadius: 0.028,
-      irisCenterX: 0.545,
-      irisCenterY: 0.322,
-      angle: 0.02,
-    },
-    rightEye: {
-      x: 0.704,
-      y: 0.326,
-      rx: 0.046,
-      ry: 0.025,
-      irisRadius: 0.025,
-      irisCenterX: 0.704,
-      irisCenterY: 0.326,
-      angle: 0.03,
-    },
-    noseTip: { x: 0.665, y: 0.405 },
-    mouthCenter: { x: 0.635, y: 0.472, width: 0.12, height: 0.035 },
-    chinCenter: { x: 0.62, y: 0.552 },
-    faceCenter: { x: 0.56, y: 0.36, rx: 0.25, ry: 0.28 },
   },
 };
 
