@@ -94,12 +94,76 @@ export class AutonomousGazeGenerator {
   }
 }
 
+export interface CameraDeviceInfo {
+  deviceId: string;
+  label: string;
+  isFrontCandidate: boolean;
+}
+
+export class FrontCameraUnconfirmedError extends Error {
+  public readonly availableCameras: CameraDeviceInfo[];
+  constructor(message: string, availableCameras: CameraDeviceInfo[] = []) {
+    super(message);
+    this.name = 'FrontCameraUnconfirmedError';
+    this.availableCameras = availableCameras;
+  }
+}
+
+const REAR_CAMERA_LABEL_RE =
+  /\b(back|rear|environment|world|telephoto|ultra\s*wide|macro|facing\s*back|camera2\s*0,\s*facing\s*back)\b/i;
+const FRONT_CAMERA_LABEL_RE =
+  /\b(front|user|selfie|facetime|facing\s*front|camera2\s*1,\s*facing\s*front|integrated|webcam|hd\s*camera|usb\s*camera)\b/i;
+
+/**
+ * Helper to verify whether an active MediaStreamTrack is a rear camera or confirmed front/user camera.
+ */
+export function inspectVideoTrackFacing(
+  track: MediaStreamTrack,
+  totalVideoDevices: number
+): {
+  isRear: boolean;
+  isConfirmedFront: boolean;
+  facingMode: string | undefined;
+  deviceId: string | undefined;
+  label: string;
+} {
+  const settings = typeof track.getSettings === 'function' ? track.getSettings() : {};
+  const facingMode = settings.facingMode;
+  const deviceId = settings.deviceId;
+  const label = (track.label || '').trim();
+
+  const isRearBySettings =
+    facingMode === 'environment' || facingMode === 'left' || facingMode === 'right';
+  const isRearByLabel = REAR_CAMERA_LABEL_RE.test(label) && !FRONT_CAMERA_LABEL_RE.test(label);
+  const isRear = isRearBySettings || isRearByLabel;
+
+  const isFrontBySettings = facingMode === 'user';
+  const isFrontByLabel = FRONT_CAMERA_LABEL_RE.test(label) && !isRearByLabel;
+  // On desktop/laptop systems with a single webcam, getSettings().facingMode is often undefined
+  const isSingleDesktopWebcam =
+    !isRear &&
+    totalVideoDevices === 1 &&
+    typeof window !== 'undefined' &&
+    !/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+
+  const isConfirmedFront =
+    !isRear && (isFrontBySettings || isFrontByLabel || isSingleDesktopWebcam);
+
+  return {
+    isRear,
+    isConfirmedFront,
+    facingMode,
+    deviceId,
+    label,
+  };
+}
+
 /**
  * Local Front-Camera Face Tracker.
- * Runs 100% locally on the user's device at a throttled 12-15 Hz cadence.
+ * Runs 100% locally on the user's device at an independent ~15 Hz cadence.
  * Never records, stores, or transmits any video frames.
- * Uses native FaceDetector API when available, combined with an illumination-invariant
- * skin-chromaticity & symmetric facial-centroid tracker so it works reliably across all browsers.
+ * Strictly prioritizes and verifies the front-facing selfie camera (640x480 @ up to 30 FPS)
+ * and never silently falls back to a rear camera.
  */
 export class LocalCameraFaceTracker {
   private stream: MediaStream | null = null;
@@ -107,62 +171,236 @@ export class LocalCameraFaceTracker {
   private detectCanvas: HTMLCanvasElement | null = null;
   private nativeDetector: any = null;
   private isRunning = false;
+  private isStarting = false;
+  private startSessionId = 0;
   private timerId: number | null = null;
 
   private faceDetected = false;
   private faceX = 0; // Normalized viewer offset (-1 left .. +1 right in viewer space)
   private faceY = 0; // Normalized viewer offset (-1 up .. +1 down in viewer space)
+  private smoothedFaceX = 0;
+  private smoothedFaceY = 0;
   private lastDetectedTimestamp = 0;
 
   // Primary tracked face centroid for multi-face stability
   private lockedCenterX = 0.5;
   private lockedCenterY = 0.5;
 
-  public async start(): Promise<void> {
+  private availableCameras: CameraDeviceInfo[] = [];
+  private activeDeviceId: string | null = null;
+
+  public getAvailableCameras(): CameraDeviceInfo[] {
+    return this.availableCameras;
+  }
+
+  public getActiveDeviceId(): string | null {
+    return this.activeDeviceId;
+  }
+
+  private async refreshAvailableCameras(): Promise<CameraDeviceInfo[]> {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+      return [];
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+      this.availableCameras = videoInputs.map((d, idx) => {
+        const rawLabel = (d.label || '').trim();
+        const isRear = REAR_CAMERA_LABEL_RE.test(rawLabel) && !FRONT_CAMERA_LABEL_RE.test(rawLabel);
+        const isFront =
+          !isRear &&
+          (FRONT_CAMERA_LABEL_RE.test(rawLabel) ||
+            (videoInputs.length === 1 &&
+              !/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '')));
+        return {
+          deviceId: d.deviceId,
+          label: rawLabel || `Camera ${idx + 1}`,
+          isFrontCandidate: isFront,
+        };
+      });
+      return this.availableCameras;
+    } catch {
+      return [];
+    }
+  }
+
+  public async start(preferredDeviceId?: string): Promise<void> {
+    if (this.isStarting) {
+      return;
+    }
     this.stop();
+    this.isStarting = true;
+    const sessionId = ++this.startSessionId;
 
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error('Camera access requires a supported browser and secure HTTPS context.');
-    }
-
-    // Request front-facing video only — never microphone
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: 'user',
-        width: { ideal: 320 },
-        height: { ideal: 240 },
-      },
-      audio: false,
-    });
-
-    this.stream = stream;
-    const video = document.createElement('video');
-    video.srcObject = stream;
-    video.muted = true;
-    video.playsInline = true;
-    await video.play();
-    this.videoEl = video;
-
-    const canvas = document.createElement('canvas');
-    canvas.width = 96;
-    canvas.height = 72;
-    this.detectCanvas = canvas;
-
-    if (typeof window !== 'undefined' && 'FaceDetector' in window) {
-      try {
-        const FaceDetectorCtor = (window as any).FaceDetector;
-        this.nativeDetector = new FaceDetectorCtor({ fastMode: true, maxDetectedFaces: 3 });
-      } catch {
-        this.nativeDetector = null;
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Camera access requires a supported browser and secure HTTPS context.');
       }
-    }
 
-    this.isRunning = true;
-    this.scheduleNextDetection();
+      const baseVideoDims: MediaTrackConstraints = {
+        width: { ideal: 640, max: 1280 },
+        height: { ideal: 480, max: 720 },
+        frameRate: { ideal: 24, max: 30 },
+      };
+
+      let stream: MediaStream | null = null;
+
+      if (preferredDeviceId) {
+        // Explicit manual camera selection by the user
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            ...baseVideoDims,
+            deviceId: { exact: preferredDeviceId },
+          },
+          audio: false,
+        });
+      } else {
+        // Step 1: Request front-facing camera using facingMode: { ideal: "user" } at 640x480 @ up to 30 FPS
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            ...baseVideoDims,
+            facingMode: { ideal: 'user' },
+          },
+          audio: false,
+        });
+      }
+
+      // If stop() was called while awaiting getUserMedia, release immediately
+      if (sessionId !== this.startSessionId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const cameras = await this.refreshAvailableCameras();
+      let track = stream.getVideoTracks()[0];
+      if (!track) {
+        stream.getTracks().forEach((t) => t.stop());
+        throw new Error('No video track available from camera.');
+      }
+
+      let inspection = inspectVideoTrackFacing(track, cameras.length);
+
+      // Step 2: If the browser returned a rear camera or failed to confirm front camera when no manual deviceId was chosen,
+      // immediately stop the unconfirmed stream and try exact front-camera constraints or a front-labeled deviceId.
+      if (!preferredDeviceId && (inspection.isRear || !inspection.isConfirmedFront)) {
+        stream.getTracks().forEach((t) => t.stop());
+        stream = null;
+
+        // Try 2A: exact facingMode: "user"
+        try {
+          const exactUserStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              ...baseVideoDims,
+              facingMode: { exact: 'user' },
+            },
+            audio: false,
+          });
+          const exactTrack = exactUserStream.getVideoTracks()[0];
+          if (exactTrack) {
+            const exactInspection = inspectVideoTrackFacing(exactTrack, cameras.length);
+            if (!exactInspection.isRear) {
+              stream = exactUserStream;
+              track = exactTrack;
+              inspection = {
+                ...exactInspection,
+                isConfirmedFront: true,
+              };
+            } else {
+              exactUserStream.getTracks().forEach((t) => t.stop());
+            }
+          }
+        } catch {
+          // Proceed to Try 2B (explicit front deviceId from enumerateDevices)
+        }
+
+        // Try 2B: Pick an explicitly front-labeled camera from enumerateDevices()
+        if (!stream) {
+          const frontCandidate = cameras.find((c) => c.isFrontCandidate && c.deviceId);
+          if (frontCandidate) {
+            try {
+              const deviceStream = await navigator.mediaDevices.getUserMedia({
+                video: {
+                  ...baseVideoDims,
+                  deviceId: { exact: frontCandidate.deviceId },
+                },
+                audio: false,
+              });
+              const devTrack = deviceStream.getVideoTracks()[0];
+              if (devTrack) {
+                const devInspection = inspectVideoTrackFacing(devTrack, cameras.length);
+                if (!devInspection.isRear) {
+                  stream = deviceStream;
+                  track = devTrack;
+                  inspection = {
+                    ...devInspection,
+                    isConfirmedFront: true,
+                  };
+                } else {
+                  deviceStream.getTracks().forEach((t) => t.stop());
+                }
+              }
+            } catch {
+              // Fall through
+            }
+          }
+        }
+      }
+
+      // Step 3: Never silently activate a rear camera!
+      if (!stream || inspection.isRear || (!preferredDeviceId && !inspection.isConfirmedFront)) {
+        if (stream) {
+          stream.getTracks().forEach((t) => t.stop());
+        }
+        throw new FrontCameraUnconfirmedError(
+          'Could not confirm the front-facing selfie camera on this device. Rear camera was blocked for your privacy. You can select a camera manually or use touch and cursor tracking.',
+          this.availableCameras
+        );
+      }
+
+      if (sessionId !== this.startSessionId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      this.stream = stream;
+      this.activeDeviceId = inspection.deviceId || preferredDeviceId || null;
+
+      track.onended = () => {
+        this.stop();
+      };
+
+      const video = document.createElement('video');
+      video.srcObject = stream;
+      video.muted = true;
+      video.playsInline = true;
+      await video.play();
+      this.videoEl = video;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 120;
+      canvas.height = 90;
+      this.detectCanvas = canvas;
+
+      if (typeof window !== 'undefined' && 'FaceDetector' in window) {
+        try {
+          const FaceDetectorCtor = (window as any).FaceDetector;
+          this.nativeDetector = new FaceDetectorCtor({ fastMode: true, maxDetectedFaces: 3 });
+        } catch {
+          this.nativeDetector = null;
+        }
+      }
+
+      this.isRunning = true;
+      this.scheduleNextDetection();
+    } finally {
+      this.isStarting = false;
+    }
   }
 
   public stop(): void {
+    this.startSessionId++;
     this.isRunning = false;
+    this.isStarting = false;
     if (this.timerId !== null) {
       window.clearTimeout(this.timerId);
       this.timerId = null;
@@ -176,9 +414,12 @@ export class LocalCameraFaceTracker {
       this.videoEl.srcObject = null;
       this.videoEl = null;
     }
+    this.activeDeviceId = null;
     this.faceDetected = false;
     this.faceX = 0;
     this.faceY = 0;
+    this.smoothedFaceX = 0;
+    this.smoothedFaceY = 0;
   }
 
   public isActive(): boolean {
@@ -190,8 +431,8 @@ export class LocalCameraFaceTracker {
     const recentlySeen = this.faceDetected || nowMs - this.lastDetectedTimestamp < 900;
     return {
       detected: this.isRunning && recentlySeen,
-      x: this.faceX,
-      y: this.faceY,
+      x: this.smoothedFaceX,
+      y: this.smoothedFaceY,
     };
   }
 
@@ -200,23 +441,37 @@ export class LocalCameraFaceTracker {
     this.timerId = window.setTimeout(async () => {
       await this.detectFrame();
       this.scheduleNextDetection();
-    }, 75); // ~13 FPS detection cadence for mobile battery & CPU efficiency
+    }, 66); // Independent ~15 FPS face tracking loop decoupled from 60 FPS ASCII rendering
   };
+
+  private updateMirroredCoordinates(rawCx: number, rawCy: number): void {
+    // Front camera is mirrored: when viewer moves to their physical right (rawCx < 0.5 in raw sensor frame),
+    // the portrait looks right (+X) directly toward the viewer.
+    const mirroredX = Math.max(-1, Math.min(1, (0.5 - rawCx) * 2.5));
+    const normalizedY = Math.max(-1, Math.min(1, (rawCy - 0.48) * 2.3));
+
+    this.faceX = mirroredX;
+    this.faceY = normalizedY;
+    // Smooth viewer coordinates at the tracker stage to prevent sudden eye jumps
+    this.smoothedFaceX += (this.faceX - this.smoothedFaceX) * 0.45;
+    this.smoothedFaceY += (this.faceY - this.smoothedFaceY) * 0.45;
+    this.faceDetected = true;
+    this.lastDetectedTimestamp = performance.now();
+  }
 
   private async detectFrame(): Promise<void> {
     if (!this.isRunning || !this.videoEl || this.videoEl.readyState < 2 || !this.detectCanvas) {
       return;
     }
 
-    const vw = this.videoEl.videoWidth || 320;
-    const vh = this.videoEl.videoHeight || 240;
+    const vw = this.videoEl.videoWidth || 640;
+    const vh = this.videoEl.videoHeight || 480;
 
     // Path A: Hardware-accelerated native FaceDetector API if available
     if (this.nativeDetector) {
       try {
         const faces = await this.nativeDetector.detect(this.videoEl);
         if (faces && faces.length > 0) {
-          // Consistently track primary face closest to previous locked center and largest area
           let bestFace = faces[0].boundingBox;
           let bestScore = -1e9;
           for (const f of faces) {
@@ -234,18 +489,10 @@ export class LocalCameraFaceTracker {
 
           const rawCx = (bestFace.x + bestFace.width * 0.5) / vw;
           const rawCy = (bestFace.y + bestFace.height * 0.5) / vh;
-          this.lockedCenterX = rawCx;
-          this.lockedCenterY = rawCy;
+          this.lockedCenterX = this.lockedCenterX * 0.45 + rawCx * 0.55;
+          this.lockedCenterY = this.lockedCenterY * 0.45 + rawCy * 0.55;
 
-          // Front camera is mirrored: when viewer moves to their right (left side of raw camera frame, rawCx < 0.5),
-          // the portrait should look right (+X) toward the viewer.
-          const mirroredX = (0.5 - rawCx) * 2.6;
-          const normalizedY = (rawCy - 0.48) * 2.4;
-
-          this.faceX = Math.max(-1, Math.min(1, mirroredX));
-          this.faceY = Math.max(-1, Math.min(1, normalizedY));
-          this.faceDetected = true;
-          this.lastDetectedTimestamp = performance.now();
+          this.updateMirroredCoordinates(this.lockedCenterX, this.lockedCenterY);
           return;
         }
       } catch {
@@ -274,17 +521,18 @@ export class LocalCameraFaceTracker {
         const g = img[p + 1];
         const b = img[p + 2];
 
-        // YCbCr chromaticity conversion for human face detection across diverse skin tones
         const Y = 0.299 * r + 0.587 * g + 0.114 * b;
         const Cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
         const Cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
 
         const isSkinChroma = Y > 35 && Cb >= 75 && Cb <= 132 && Cr >= 130 && Cr <= 178;
         if (isSkinChroma) {
-          // Weight central region and proximity to locked face position
           const nx = x / cw;
           const ny = y / ch;
-          const proximity = Math.max(0.25, 1.0 - Math.hypot(nx - this.lockedCenterX, ny - this.lockedCenterY));
+          const proximity = Math.max(
+            0.25,
+            1.0 - Math.hypot(nx - this.lockedCenterX, ny - this.lockedCenterY)
+          );
           const w = proximity * (Y / 255);
           sumX += nx * w;
           sumY += ny * w;
@@ -298,17 +546,10 @@ export class LocalCameraFaceTracker {
     if (skinPixelCount >= minFacePixels && totalWeight > 0) {
       const rawCx = sumX / totalWeight;
       const rawCy = sumY / totalWeight;
-      this.lockedCenterX = this.lockedCenterX * 0.6 + rawCx * 0.4;
-      this.lockedCenterY = this.lockedCenterY * 0.6 + rawCy * 0.4;
+      this.lockedCenterX = this.lockedCenterX * 0.55 + rawCx * 0.45;
+      this.lockedCenterY = this.lockedCenterY * 0.55 + rawCy * 0.45;
 
-      // Mirror front camera X so portrait looks directly toward the viewer's physical position
-      const mirroredX = (0.5 - this.lockedCenterX) * 2.8;
-      const normalizedY = (this.lockedCenterY - 0.48) * 2.5;
-
-      this.faceX = Math.max(-1, Math.min(1, mirroredX));
-      this.faceY = Math.max(-1, Math.min(1, normalizedY));
-      this.faceDetected = true;
-      this.lastDetectedTimestamp = performance.now();
+      this.updateMirroredCoordinates(this.lockedCenterX, this.lockedCenterY);
     } else {
       this.faceDetected = false;
     }

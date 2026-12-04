@@ -43,8 +43,16 @@ import {
   TrackingMode,
   createProceduralFallbackPortrait,
 } from './utils/asciiEngine';
-import { LocalCameraFaceTracker, PhoneTiltTracker } from './utils/gazeController';
+import {
+  CameraDeviceInfo,
+  FrontCameraUnconfirmedError,
+  LocalCameraFaceTracker,
+  PhoneTiltTracker,
+  inspectVideoTrackFacing,
+} from './utils/gazeController';
 import { validateAndDecodeImageFile, validateVideoFile } from './utils/securityConfig';
+import portraitChiaroscuroUrl from './assets/images/studio_portrait_chiaroscuro_1796294056195.jpg';
+import portraitSculpturalUrl from './assets/images/sculptural_portrait_profile_1796294059493.jpg';
 
 interface SamplePortrait {
   id: string;
@@ -56,12 +64,12 @@ const SAMPLE_PORTRAITS: SamplePortrait[] = [
   {
     id: 'chiaroscuro_study',
     label: 'Portrait I',
-    src: '/src/assets/images/studio_portrait_chiaroscuro_1796294056195.jpg',
+    src: portraitChiaroscuroUrl,
   },
   {
     id: 'sculptural_study',
     label: 'Portrait II',
-    src: '/src/assets/images/sculptural_portrait_profile_1796294059493.jpg',
+    src: portraitSculpturalUrl,
   },
 ];
 
@@ -131,6 +139,8 @@ export default function App() {
   const [cameraModalError, setCameraModalError] = useState<string | null>(null);
   const [isCameraTrackingActive, setIsCameraTrackingActive] = useState<boolean>(false);
   const [isTiltTrackingActive, setIsTiltTrackingActive] = useState<boolean>(false);
+  const [availableCameras, setAvailableCameras] = useState<CameraDeviceInfo[]>([]);
+  const [selectedCameraDeviceId, setSelectedCameraDeviceId] = useState<string>('');
 
   const [stats, setStats] = useState<{
     activeGlyphs: number;
@@ -152,13 +162,40 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hiddenVideoRef = useRef<HTMLVideoElement | null>(null);
   const webcamStreamRef = useRef<MediaStream | null>(null);
+  const isStartingMirrorRef = useRef<boolean>(false);
   const activeVideoObjectUrlRef = useRef<string | null>(null);
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
+  const portraitLoadReqIdRef = useRef<number>(0);
+  const sampleImageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const proceduralFallbackRef = useRef<HTMLCanvasElement | null>(null);
 
   // Touch drag state for swipe-to-dismiss mobile bottom sheet
   const sheetDragStartYRef = useRef<number | null>(null);
+
+  // Prevent unnecessary App re-renders during pointer movement unless stats meaningfully change
+  const handleStatsUpdate = useCallback(
+    (next: {
+      activeGlyphs: number;
+      gridSpec: string;
+      fps: number;
+      activeTrackingSource: ActiveTrackingSource;
+    }) => {
+      setStats((prev) => {
+        if (
+          prev.activeTrackingSource === next.activeTrackingSource &&
+          prev.gridSpec === next.gridSpec &&
+          Math.abs(prev.fps - next.fps) <= 1 &&
+          Math.abs(prev.activeGlyphs - next.activeGlyphs) < 150
+        ) {
+          return prev;
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   const showBriefNotice = useCallback((msg: string) => {
     setStatusNotice(msg);
@@ -173,6 +210,7 @@ export default function App() {
 
   // Stop live webcam ASCII mirror or uploaded video streams and revoke any active Blob URLs cleanly
   const stopMediaSourceStreams = useCallback(() => {
+    isStartingMirrorRef.current = false;
     if (webcamStreamRef.current) {
       webcamStreamRef.current.getTracks().forEach((track) => track.stop());
       webcamStreamRef.current = null;
@@ -201,6 +239,69 @@ export default function App() {
     showBriefNotice('Camera access stopped.');
   }, [showBriefNotice]);
 
+  // Load a still portrait photograph from a verified internal asset URL and atomically update activeSampleId + imageSource
+  const loadPortraitFromAssetUrl = useCallback(
+    (url: string, sampleId: string = SAMPLE_PORTRAITS[0].id) => {
+      const reqId = ++portraitLoadReqIdRef.current;
+      stopMediaSourceStreams();
+      setStatusError(null);
+
+      const cached = sampleImageCacheRef.current.get(url);
+      if (cached && cached.complete && cached.naturalWidth > 0) {
+        setActiveSampleId(sampleId);
+        setImageSource(cached);
+        setSourceMode('portrait');
+        setIsPlaying(true);
+        setReconstructTrigger((n) => n + 1);
+        return;
+      }
+
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        sampleImageCacheRef.current.set(url, img);
+        if (reqId !== portraitLoadReqIdRef.current) return;
+        setActiveSampleId(sampleId);
+        setImageSource(img);
+        setSourceMode('portrait');
+        setIsPlaying(true);
+        setReconstructTrigger((n) => n + 1);
+      };
+      img.onerror = () => {
+        if (reqId !== portraitLoadReqIdRef.current) return;
+        if (!proceduralFallbackRef.current) {
+          proceduralFallbackRef.current = createProceduralFallbackPortrait();
+        }
+        setActiveSampleId(sampleId);
+        setImageSource(proceduralFallbackRef.current);
+        setSourceMode('portrait');
+        setIsPlaying(true);
+        setReconstructTrigger((n) => n + 1);
+      };
+      img.src = url;
+    },
+    [stopMediaSourceStreams]
+  );
+
+  // Handle Portrait I / Portrait II selection without any page navigation, reload, or settings reset
+  const handleSelectSamplePortrait = useCallback(
+    (sample: SamplePortrait, e?: React.MouseEvent) => {
+      if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      if (
+        sourceMode === 'portrait' &&
+        activeSampleId === sample.id &&
+        imageSource !== null
+      ) {
+        return;
+      }
+      loadPortraitFromAssetUrl(sample.src, sample.id);
+    },
+    [sourceMode, activeSampleId, imageSource, loadPortraitFromAssetUrl]
+  );
+
   // Stop all active camera usage (whether Live Eye Tracking or Live Camera Mirror)
   const handleStopAllCameras = useCallback(() => {
     if (isCameraTrackingActive) {
@@ -212,65 +313,60 @@ export default function App() {
       }));
     }
     if (sourceMode === 'webcam') {
-      stopMediaSourceStreams();
-      setActiveSampleId(SAMPLE_PORTRAITS[0].id);
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        setImageSource(img);
-        setSourceMode('portrait');
-      };
-      img.onerror = () => {
-        setImageSource(createProceduralFallbackPortrait());
-        setSourceMode('portrait');
-      };
-      img.src = SAMPLE_PORTRAITS[0].src;
+      loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src, SAMPLE_PORTRAITS[0].id);
     }
     showBriefNotice('Camera stopped.');
-  }, [isCameraTrackingActive, sourceMode, stopMediaSourceStreams, showBriefNotice]);
+  }, [isCameraTrackingActive, sourceMode, loadPortraitFromAssetUrl, showBriefNotice]);
 
-  // Load a still portrait photograph from a verified internal asset URL
-  const loadPortraitFromAssetUrl = useCallback(
-    (url: string) => {
+  // Clear Portrait: safely release custom user photo/video, stop active cameras, and restore default sample portrait without ever blanking the UI
+  const handleClearPortrait = useCallback(
+    (e?: React.MouseEvent) => {
+      if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+
       stopMediaSourceStreams();
-      setStatusError(null);
+      if (isCameraTrackingActive) {
+        cameraTrackerRef.current.stop();
+        setIsCameraTrackingActive(false);
+        setSettings((prev) => ({
+          ...prev,
+          trackingMode: prev.trackingMode === 'camera' ? 'auto' : prev.trackingMode,
+        }));
+      }
 
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        setImageSource(img);
-        setSourceMode('portrait');
-        setIsPlaying(true);
-        setReconstructTrigger((n) => n + 1);
-      };
-      img.onerror = () => {
-        const fallbackCanvas = createProceduralFallbackPortrait();
-        setImageSource(fallbackCanvas);
-        setSourceMode('portrait');
-        setIsPlaying(true);
-        setReconstructTrigger((n) => n + 1);
-      };
-      img.src = url;
+      const defaultSample = SAMPLE_PORTRAITS[0];
+
+      setStatusError(null);
+      setIsPreparingPortrait(false);
+      setHideUI(false);
+
+      if (photoInputRef.current) photoInputRef.current.value = '';
+      if (videoInputRef.current) videoInputRef.current.value = '';
+
+      loadPortraitFromAssetUrl(defaultSample.src, defaultSample.id);
+
+      setActiveMobileSheet(null);
+      showBriefNotice('Portrait cleared. Restored default studio portrait.');
     },
-    [stopMediaSourceStreams]
+    [stopMediaSourceStreams, isCameraTrackingActive, loadPortraitFromAssetUrl, showBriefNotice]
   );
 
-  // Clear Portrait: release current user photo/video, revoke Blob URLs, clear canvas buffers, and restore studio sample
-  const handleClearPortrait = useCallback(() => {
-    stopMediaSourceStreams();
-    if (imageSource instanceof HTMLCanvasElement) {
-      imageSource.width = 0;
-      imageSource.height = 0;
-    }
-    setActiveSampleId(SAMPLE_PORTRAITS[0].id);
-    loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src);
-    setActiveMobileSheet(null);
-    showBriefNotice('Portrait and temporary local media cleared.');
-  }, [stopMediaSourceStreams, imageSource, loadPortraitFromAssetUrl, showBriefNotice]);
-
-  // Immediately display an animated sample portrait on startup and clean up all hardware streams on unmount
+  // Preload both built-in studio sample portraits on startup and clean up all hardware streams on unmount
   useEffect(() => {
-    loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src);
+    for (const sample of SAMPLE_PORTRAITS) {
+      if (!sampleImageCacheRef.current.has(sample.src)) {
+        const preloadImg = new Image();
+        preloadImg.crossOrigin = 'anonymous';
+        preloadImg.onload = () => {
+          sampleImageCacheRef.current.set(sample.src, preloadImg);
+        };
+        preloadImg.src = sample.src;
+      }
+    }
+
+    loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src, SAMPLE_PORTRAITS[0].id);
     const camTracker = cameraTrackerRef.current;
     const tiltTracker = tiltTrackerRef.current;
     return () => {
@@ -292,8 +388,7 @@ export default function App() {
           setIsCameraTrackingActive(false);
         }
         if (sourceMode === 'webcam') {
-          stopMediaSourceStreams();
-          setSourceMode('portrait');
+          loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src, SAMPLE_PORTRAITS[0].id);
         }
       }
     };
@@ -307,7 +402,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [isCameraTrackingActive, sourceMode, stopMediaSourceStreams]);
+  }, [isCameraTrackingActive, sourceMode, loadPortraitFromAssetUrl, stopMediaSourceStreams]);
 
   // Listen to browser fullscreen changes
   useEffect(() => {
@@ -330,12 +425,27 @@ export default function App() {
   };
 
   // Native browser getUserMedia request — triggered ONLY after user clicks "Enable Eye Tracking" in custom modal
-  const handleConfirmEnableCameraTracking = async () => {
+  // Strictly prioritizes and verifies the front-facing selfie camera (640x480 @ up to 30 FPS)
+  const handleConfirmEnableCameraTracking = async (overrideDeviceId?: string) => {
     setIsRequestingCamera(true);
     setCameraModalError(null);
 
+    const targetDeviceId =
+      typeof overrideDeviceId === 'string' && overrideDeviceId.length > 0
+        ? overrideDeviceId
+        : selectedCameraDeviceId || undefined;
+
     try {
-      await cameraTrackerRef.current.start();
+      await cameraTrackerRef.current.start(targetDeviceId);
+      const cams = cameraTrackerRef.current.getAvailableCameras();
+      const activeId = cameraTrackerRef.current.getActiveDeviceId();
+      if (cams.length > 0) {
+        setAvailableCameras(cams);
+      }
+      if (activeId) {
+        setSelectedCameraDeviceId(activeId);
+      }
+
       setIsCameraTrackingActive(true);
       setSettings((prev) => ({
         ...prev,
@@ -343,16 +453,33 @@ export default function App() {
         trackingMode: 'camera',
       }));
       setIsCameraModalOpen(false);
-      showBriefNotice('Live Eye Tracking active — portrait is following you.');
+      showBriefNotice('Live Eye Tracking active — front camera following you.');
     } catch (err: unknown) {
       setIsCameraTrackingActive(false);
-      const rawMsg = err instanceof Error ? err.message : '';
-      const friendlyMsg =
-        rawMsg.toLowerCase().includes('denied') || rawMsg.toLowerCase().includes('permission')
-          ? 'Camera permission was declined. Continuing with touch, mouse, and autonomous animation. You can retry anytime from Tracking settings.'
-          : rawMsg.toLowerCase().includes('in use') || rawMsg.toLowerCase().includes('notreadable')
-            ? 'Camera is currently in use by another application. Continuing with touch, cursor, and autonomous mode.'
-            : 'Camera tracking unavailable on this device or browser context. Continuing with touch, cursor, and autonomous mode.';
+      const cams = cameraTrackerRef.current.getAvailableCameras();
+      if (cams.length > 0) {
+        setAvailableCameras(cams);
+      }
+
+      let friendlyMsg =
+        'Camera tracking unavailable on this device or browser context. Continuing with touch, cursor, and autonomous mode.';
+
+      if (err instanceof FrontCameraUnconfirmedError) {
+        friendlyMsg = err.message;
+        if (err.availableCameras.length > 0) {
+          setAvailableCameras(err.availableCameras);
+        }
+      } else if (err instanceof Error) {
+        const rawMsg = err.message.toLowerCase();
+        if (rawMsg.includes('denied') || rawMsg.includes('permission') || rawMsg.includes('notallowed')) {
+          friendlyMsg =
+            'Camera permission was declined. Continuing with touch, mouse, and autonomous animation. You can retry anytime from Tracking settings.';
+        } else if (rawMsg.includes('in use') || rawMsg.includes('notreadable')) {
+          friendlyMsg =
+            'Camera is currently in use by another application. Continuing with touch, cursor, and autonomous mode.';
+        }
+      }
+
       setCameraModalError(friendlyMsg);
       setStatusError(friendlyMsg);
       setIsCameraModalOpen(false);
@@ -363,6 +490,13 @@ export default function App() {
     } finally {
       setIsRequestingCamera(false);
     }
+  };
+
+  // Manual camera device selection when multiple cameras exist or automatic front-camera detection needs user choice
+  const handleManualCameraSelect = async (deviceId: string) => {
+    setSelectedCameraDeviceId(deviceId);
+    if (!deviceId) return;
+    await handleConfirmEnableCameraTracking(deviceId);
   };
 
   const handleDismissCameraModal = () => {
@@ -441,10 +575,6 @@ export default function App() {
     }
 
     stopMediaSourceStreams();
-    if (imageSource instanceof HTMLCanvasElement) {
-      imageSource.width = 0;
-      imageSource.height = 0;
-    }
 
     // Ensure Auto Enhance is enabled by default for newly selected photographs
     setSettings((prev) => ({
@@ -516,8 +646,9 @@ export default function App() {
     };
   };
 
-  // Handle Live Camera Mirror (replaces portrait with real-time local ASCII camera feed)
+  // Handle Live Camera Mirror (replaces portrait with real-time local ASCII front-camera feed)
   const handleStartLiveAsciiMirror = async () => {
+    if (isStartingMirrorRef.current) return;
     stopMediaSourceStreams();
     setStatusError(null);
 
@@ -526,29 +657,51 @@ export default function App() {
       return;
     }
 
+    isStartingMirrorRef.current = true;
     try {
+      const baseDims: MediaTrackConstraints = {
+        width: { ideal: 640, max: 1280 },
+        height: { ideal: 480, max: 720 },
+        frameRate: { ideal: 24, max: 30 },
+      };
+
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          facingMode: 'user',
-        },
+        video: selectedCameraDeviceId
+          ? { ...baseDims, deviceId: { exact: selectedCameraDeviceId } }
+          : { ...baseDims, facingMode: { ideal: 'user' } },
         audio: false,
       });
 
-      // Handle unexpected camera stream interruption gracefully
+      const devices =
+        typeof navigator.mediaDevices.enumerateDevices === 'function'
+          ? (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'videoinput')
+          : [];
       const videoTrack = stream.getVideoTracks()[0];
+
       if (videoTrack) {
+        const check = inspectVideoTrackFacing(videoTrack, devices.length);
+        // Never silently activate a rear camera
+        if (!selectedCameraDeviceId && check.isRear) {
+          stream.getTracks().forEach((t) => t.stop());
+          setStatusError(
+            'Rear camera was blocked to prioritize front-facing selfie mode. Please select your front camera in Tracking settings or use touch/cursor interaction.'
+          );
+          return;
+        }
+
         videoTrack.onended = () => {
           stopMediaSourceStreams();
-          setSourceMode('portrait');
+          loadPortraitFromAssetUrl(SAMPLE_PORTRAITS[0].src, SAMPLE_PORTRAITS[0].id);
           showBriefNotice('Camera stream ended.');
         };
       }
 
       webcamStreamRef.current = stream;
       const vid = hiddenVideoRef.current;
-      if (!vid) return;
+      if (!vid) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
 
       vid.srcObject = stream;
       vid.muted = true;
@@ -566,8 +719,10 @@ export default function App() {
       const friendly =
         rawMsg.toLowerCase().includes('denied') || rawMsg.toLowerCase().includes('permission')
           ? 'Camera permission denied. Continuing in local portrait mode.'
-          : 'Camera unavailable or already in use.';
+          : 'Front camera unavailable or already in use.';
       setStatusError(friendly);
+    } finally {
+      isStartingMirrorRef.current = false;
     }
   };
 
@@ -693,7 +848,7 @@ export default function App() {
         isOpen={isCameraModalOpen}
         isRequesting={isRequestingCamera}
         errorMessage={cameraModalError}
-        onConfirmEnable={handleConfirmEnableCameraTracking}
+        onConfirmEnable={() => handleConfirmEnableCameraTracking()}
         onDismissWithoutCamera={handleDismissCameraModal}
       />
 
@@ -711,47 +866,38 @@ export default function App() {
 
       {/* =====================================================================
           TOP NAVIGATION BAR (Responsive Desktop & Compact Mobile Header)
+          Non-overlapping flex-wrap layout keeps Portrait I & Portrait II always visible and clickable
           ===================================================================== */}
       {!hideUI && (
-        <header className="flex items-center justify-between gap-3 px-4 md:px-5 py-2.5 md:py-3 border-b border-zinc-900 bg-black/95 backdrop-blur-md z-30 shrink-0">
-          {/* Left: Application Name, Live Status & Sample Switcher */}
-          <div className="flex items-center gap-3 min-w-0">
-            <a
-              href="#top"
+        <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3.5 md:px-5 py-2.5 border-b border-zinc-900 bg-black/95 backdrop-blur-md z-30 shrink-0">
+          {/* Left: Application Name & Dedicated Sample Portrait Switcher */}
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0 relative z-20">
+            <button
+              type="button"
               onClick={(e) => {
                 e.preventDefault();
                 setReconstructTrigger((n) => n + 1);
               }}
-              className="text-sm font-semibold tracking-tight text-white whitespace-nowrap shrink-0"
+              className="text-sm font-semibold tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
             >
               Living Portrait AI
-            </a>
+            </button>
 
-            <span className="text-zinc-700" aria-hidden="true">
-              ·
-            </span>
-
-            {/* Visible Camera Active Indicator or Active Tracking Source */}
-            {isAnyCameraActive ? (
-              <span className="text-[11px] font-mono text-white truncate">Camera active</span>
-            ) : (
-              <span className="text-[11px] font-mono text-zinc-400 truncate">
-                {stats.activeTrackingSource}
-              </span>
-            )}
-
-            {/* Sample Portrait Switcher */}
-            <div className="hidden sm:flex items-center gap-1 ml-2 text-xs text-zinc-400">
+            {/* Sample Portrait Switcher — Dedicated non-shrinking pill group, always visible & clickable on desktop and mobile */}
+            <div
+              role="group"
+              aria-label="Sample portraits"
+              className="flex items-center gap-1 p-0.5 bg-zinc-950 border border-zinc-800/90 rounded-lg text-xs shrink-0 relative z-20"
+            >
               {SAMPLE_PORTRAITS.map((sample) => (
                 <button
                   key={sample.id}
-                  onClick={() => {
-                    setActiveSampleId(sample.id);
-                    loadPortraitFromAssetUrl(sample.src);
-                  }}
-                  className={`px-2.5 py-1 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  type="button"
+                  onClick={(e) => handleSelectSamplePortrait(sample, e)}
+                  aria-pressed={sourceMode === 'portrait' && activeSampleId === sample.id}
+                  className={`px-2.5 py-1 rounded-md font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     sourceMode === 'portrait' && activeSampleId === sample.id
-                      ? 'bg-zinc-900 text-white'
+                      ? 'bg-white text-black'
                       : 'text-zinc-400 hover:text-white'
                   }`}
                 >
@@ -759,12 +905,20 @@ export default function App() {
                 </button>
               ))}
             </div>
+
+            {/* Visible Camera Active Indicator when camera is running */}
+            {isAnyCameraActive && (
+              <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-[11px] font-mono text-white whitespace-nowrap shrink-0">
+                Camera active
+              </span>
+            )}
           </div>
 
           {/* Mobile Compact Quick Actions (Play/Pause & Stop Camera if active) */}
           <div className="flex md:hidden items-center gap-1.5 shrink-0">
             {isAnyCameraActive && (
               <button
+                type="button"
                 onClick={handleStopAllCameras}
                 className="min-h-[36px] px-2.5 py-1 text-[11px] font-medium rounded-lg border border-zinc-700 bg-zinc-900 text-white whitespace-nowrap shrink-0 cursor-pointer"
               >
@@ -772,6 +926,7 @@ export default function App() {
               </button>
             )}
             <button
+              type="button"
               onClick={handleTogglePlayPause}
               aria-label={isPlaying ? 'Pause' : 'Play'}
               className="min-h-[36px] min-w-[36px] p-2 rounded-lg border border-zinc-800 bg-zinc-950 text-zinc-200 flex items-center justify-center cursor-pointer"
@@ -780,21 +935,12 @@ export default function App() {
             </button>
           </div>
 
-          {/* Desktop Action Toolbar (Hidden on <768px) */}
-          <div className="hidden md:flex items-center gap-2 shrink-0">
-            {/* Subtle Private by Design Badge near Photo Selection */}
+          {/* Desktop Action Toolbar (Wraps cleanly without overlapping Sample Portrait Switcher) */}
+          <div className="hidden md:flex flex-wrap items-center justify-end gap-1.5 lg:gap-2 relative z-10">
             <button
-              onClick={() => setIsPrivacyModalOpen(true)}
-              title="Your photos stay on your device. No cloud uploads. No photo storage."
-              className="hidden xl:flex items-center gap-1.5 px-2.5 py-1 text-[11px] text-zinc-400 hover:text-zinc-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-zinc-300" />
-              <span>Private by design</span>
-            </button>
-
-            <button
+              type="button"
               onClick={() => photoInputRef.current?.click()}
-              className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 lg:px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                 sourceMode === 'portrait' && activeSampleId === 'custom_photo'
                   ? 'bg-white text-black border-white'
                   : 'bg-zinc-950 text-zinc-200 border-zinc-800 hover:border-zinc-600 hover:text-white'
@@ -805,8 +951,9 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={() => videoInputRef.current?.click()}
-              className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 lg:px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                 sourceMode === 'video'
                   ? 'bg-white text-black border-white'
                   : 'bg-zinc-950 text-zinc-200 border-zinc-800 hover:border-zinc-600 hover:text-white'
@@ -817,10 +964,11 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={
                 isCameraTrackingActive ? handleDisableCameraTracking : handlePromptLiveEyeTracking
               }
-              className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 lg:px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                 isCameraTrackingActive
                   ? 'bg-white text-black border-white'
                   : 'bg-zinc-950 text-zinc-200 border-zinc-800 hover:border-zinc-600 hover:text-white'
@@ -831,10 +979,11 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={
                 sourceMode === 'webcam' ? handleStopAllCameras : handleStartLiveAsciiMirror
               }
-              className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 lg:px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                 sourceMode === 'webcam'
                   ? 'bg-white text-black border-white'
                   : 'bg-zinc-950 text-zinc-200 border-zinc-800 hover:border-zinc-600 hover:text-white'
@@ -845,15 +994,17 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={handleTogglePlayPause}
               title={isPlaying ? 'Pause Animation' : 'Play Animation'}
-              className="px-3 py-1.5 text-xs font-medium rounded border border-zinc-800 bg-zinc-950 text-zinc-200 hover:border-zinc-600 hover:text-white transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              className="px-2.5 lg:px-3 py-1.5 text-xs font-medium rounded border border-zinc-800 bg-zinc-950 text-zinc-200 hover:border-zinc-600 hover:text-white transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
             >
               {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
               {isPlaying ? 'Pause' : 'Play'}
             </button>
 
             <button
+              type="button"
               onClick={handleToggleFullscreen}
               title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
               className="p-1.5 text-xs font-medium rounded border border-zinc-800 bg-zinc-950 text-zinc-200 hover:border-zinc-600 hover:text-white transition-colors shrink-0 cursor-pointer"
@@ -866,9 +1017,10 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={() => setShowDesktopSidebar((prev) => !prev)}
               title="Toggle Studio Settings Panel"
-              className={`px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`px-2.5 lg:px-3 py-1.5 text-xs font-medium rounded border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer ${
                 showDesktopSidebar
                   ? 'bg-white text-black border-white'
                   : 'bg-zinc-950 text-zinc-200 border-zinc-800 hover:border-zinc-600 hover:text-white'
@@ -879,6 +1031,7 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={() => setHideUI(true)}
               title="Hide UI Controls"
               className="px-2.5 py-1.5 text-xs font-medium rounded border border-zinc-800 bg-zinc-950 text-zinc-300 hover:border-zinc-600 hover:text-white transition-colors flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
@@ -894,13 +1047,9 @@ export default function App() {
           MAIN WORKSPACE STAGE (100% Portrait Focus on Mobile, Sidebar on Desktop)
           ===================================================================== */}
       <main className="flex-1 flex relative overflow-hidden bg-black min-h-0">
-        {/* Central ASCII Portrait Viewport */}
-        <div
-          className={`flex-1 h-full relative overflow-hidden bg-black flex flex-col ${
-            !hideUI ? 'pb-[76px] md:pb-0' : ''
-          }`}
-        >
-          <div className="flex-1 w-full h-full relative overflow-hidden">
+        {/* Central ASCII Portrait Viewport + Non-Overlapping Bottom Stage Footer */}
+        <div className="flex-1 h-full relative overflow-hidden bg-black flex flex-col min-w-0 min-h-0">
+          <div className="flex-1 w-full relative overflow-hidden min-h-0">
             <AsciiPortraitCanvas
               sourceMode={sourceMode}
               activeSampleId={activeSampleId}
@@ -915,96 +1064,110 @@ export default function App() {
               reconstructTrigger={reconstructTrigger}
               onZoomChange={(newZoom) => updateSetting('zoomLevel', newZoom)}
               onProcessingStateChange={setIsPreparingPortrait}
-              onStatsUpdate={setStats}
+              onStatsUpdate={handleStatsUpdate}
               canvasRef={canvasRef}
             />
+
+            {/* Subtle Local AI Processing Indicator while preparing a newly selected portrait */}
+            {isPreparingPortrait && !hideUI && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="absolute top-12 left-1/2 -translate-x-1/2 z-30 bg-zinc-950/90 border border-zinc-800 text-zinc-200 px-3 py-1.5 rounded-lg text-[11px] font-mono flex items-center gap-2 shadow-lg pointer-events-none"
+              >
+                <RefreshCw className="w-3 h-3 animate-spin text-white" />
+                <span>Preparing portrait locally…</span>
+              </div>
+            )}
+
+            {/* Desktop Subtle Telemetry Caption */}
+            {!hideUI && (
+              <div className="hidden md:flex absolute top-3.5 left-5 z-20 pointer-events-none items-center gap-2 text-[11px] font-mono tabular-nums text-zinc-400">
+                <span className="text-zinc-200">
+                  {isAnyCameraActive ? 'Camera active' : stats.activeTrackingSource}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{stats.activeGlyphs.toLocaleString()} chars</span>
+                <span aria-hidden="true">·</span>
+                <span>{stats.gridSpec}</span>
+                <span aria-hidden="true">·</span>
+                <span>{stats.fps} FPS</span>
+              </div>
+            )}
+
+            {/* Brief Confirmation Toast */}
+            {statusNotice && !hideUI && (
+              <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-30 bg-zinc-950/95 border border-zinc-800 text-zinc-200 px-3.5 py-2 rounded-lg text-xs font-mono shadow-lg animate-fadeIn whitespace-nowrap">
+                {statusNotice}
+              </div>
+            )}
+
+            {/* Friendly Validation / Camera Error Banner */}
+            {statusError && !hideUI && (
+              <div className="absolute top-12 left-4 right-4 md:left-5 md:right-auto max-w-md z-30 bg-zinc-950 border border-zinc-700 text-zinc-200 px-3.5 py-2.5 rounded-xl flex items-start gap-2.5 shadow-xl">
+                <AlertCircle className="w-4 h-4 text-zinc-300 shrink-0 mt-0.5" />
+                <div className="text-xs leading-relaxed">
+                  <p className="text-zinc-300">{statusError}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStatusError(null)}
+                  className="ml-auto text-xs text-zinc-400 hover:text-white cursor-pointer p-1"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {/* Subtle Floating Restore Controls Button in Fullscreen / Presentation Mode */}
+            {hideUI && (
+              <button
+                type="button"
+                onClick={handleExitPresentationMode}
+                className="absolute top-4 right-4 z-40 min-h-[40px] px-3.5 py-2 text-xs font-medium rounded-xl border border-zinc-800/90 bg-black/75 backdrop-blur-md text-zinc-300 hover:text-white hover:border-zinc-600 transition-colors flex items-center gap-1.5 cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                Restore Controls
+              </button>
+            )}
           </div>
 
-          {/* Subtle Local AI Processing Indicator while preparing a newly selected portrait */}
-          {isPreparingPortrait && !hideUI && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="absolute top-12 left-1/2 -translate-x-1/2 z-30 bg-zinc-950/90 border border-zinc-800 text-zinc-200 px-3 py-1.5 rounded-lg text-[11px] font-mono flex items-center gap-2 shadow-lg pointer-events-none"
-            >
-              <RefreshCw className="w-3 h-3 animate-spin text-white" />
-              <span>Preparing portrait locally…</span>
-            </div>
-          )}
-
-          {/* Desktop Subtle Telemetry Caption */}
-          {!hideUI && (
-            <div className="hidden md:flex absolute top-3.5 left-5 z-20 pointer-events-none items-center gap-2 text-[11px] font-mono tabular-nums text-zinc-400">
-              <span className="text-zinc-200">
-                {isAnyCameraActive ? 'Camera active' : stats.activeTrackingSource}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>{stats.activeGlyphs.toLocaleString()} chars</span>
-              <span aria-hidden="true">·</span>
-              <span>{stats.gridSpec}</span>
-              <span aria-hidden="true">·</span>
-              <span>{stats.fps} FPS</span>
-            </div>
-          )}
-
-          {/* Subtle Website Footer on Stage (Privacy Policy & Feedback) */}
+          {/* Dedicated Non-Overlapping Website Footer Bar (Private by Design, Privacy Policy & Feedback) */}
           {!hideUI && (
             <footer
               aria-label="Site footer"
-              className="absolute bottom-[78px] md:bottom-3.5 left-4 md:left-5 z-20 flex items-center gap-2.5 text-[11px] text-zinc-500 bg-black/70 backdrop-blur-xs px-2.5 py-1 rounded-lg border border-zinc-900/80"
+              className="shrink-0 border-t border-zinc-900 bg-black/95 px-3.5 md:px-5 py-1.5 z-20 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-zinc-400"
             >
               <button
                 type="button"
                 onClick={() => setIsPrivacyModalOpen(true)}
-                className="hover:text-zinc-200 transition-colors cursor-pointer"
+                title="Your photos stay on your device. No cloud uploads. No photo storage."
+                className="inline-flex items-center gap-1.5 text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
               >
-                Privacy Policy
+                <ShieldCheck className="w-3.5 h-3.5 text-zinc-300 shrink-0" />
+                <span>Private by design — 100% local browser processing</span>
               </button>
-              <span className="text-zinc-700" aria-hidden="true">
-                ·
-              </span>
-              <button
-                type="button"
-                onClick={() => setIsFeedbackModalOpen(true)}
-                className="hover:text-zinc-200 transition-colors cursor-pointer"
-              >
-                Feedback
-              </button>
-            </footer>
-          )}
 
-          {/* Brief Confirmation Toast */}
-          {statusNotice && !hideUI && (
-            <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-30 bg-zinc-950/95 border border-zinc-800 text-zinc-200 px-3.5 py-2 rounded-lg text-xs font-mono shadow-lg animate-fadeIn whitespace-nowrap">
-              {statusNotice}
-            </div>
-          )}
-
-          {/* Friendly Validation / Camera Error Banner */}
-          {statusError && !hideUI && (
-            <div className="absolute top-12 left-4 right-4 md:left-5 md:right-auto max-w-md z-30 bg-zinc-950 border border-zinc-700 text-zinc-200 px-3.5 py-2.5 rounded-xl flex items-start gap-2.5 shadow-xl">
-              <AlertCircle className="w-4 h-4 text-zinc-300 shrink-0 mt-0.5" />
-              <div className="text-xs leading-relaxed">
-                <p className="text-zinc-300">{statusError}</p>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setIsPrivacyModalOpen(true)}
+                  className="hover:text-zinc-200 transition-colors cursor-pointer"
+                >
+                  Privacy Policy
+                </button>
+                <span className="text-zinc-700" aria-hidden="true">
+                  ·
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setIsFeedbackModalOpen(true)}
+                  className="hover:text-zinc-200 transition-colors cursor-pointer"
+                >
+                  Feedback
+                </button>
               </div>
-              <button
-                onClick={() => setStatusError(null)}
-                className="ml-auto text-xs text-zinc-400 hover:text-white cursor-pointer p-1"
-              >
-                ✕
-              </button>
-            </div>
-          )}
-
-          {/* Subtle Floating Restore Controls Button in Fullscreen / Presentation Mode */}
-          {hideUI && (
-            <button
-              onClick={handleExitPresentationMode}
-              className="absolute top-4 right-4 z-40 min-h-[40px] px-3.5 py-2 text-xs font-medium rounded-xl border border-zinc-800/90 bg-black/75 backdrop-blur-md text-zinc-300 hover:text-white hover:border-zinc-600 transition-colors flex items-center gap-1.5 cursor-pointer"
-            >
-              <Eye className="w-3.5 h-3.5" />
-              Restore Controls
-            </button>
+            </footer>
           )}
         </div>
 
@@ -1185,6 +1348,7 @@ export default function App() {
                 <div className="flex flex-col gap-2 pt-2 border-t border-zinc-900">
                   {isCameraTrackingActive ? (
                     <button
+                      type="button"
                       onClick={handleDisableCameraTracking}
                       className="w-full py-2 px-3 text-xs font-medium text-white bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                     >
@@ -1193,6 +1357,7 @@ export default function App() {
                     </button>
                   ) : (
                     <button
+                      type="button"
                       onClick={handlePromptLiveEyeTracking}
                       className="w-full py-2 px-3 text-xs font-medium text-black bg-white hover:bg-zinc-200 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                     >
@@ -1201,7 +1366,30 @@ export default function App() {
                     </button>
                   )}
 
+                  {availableCameras.length > 1 && (
+                    <div className="flex flex-col gap-1 pt-1">
+                      <label htmlFor="desktop-camera-select" className="text-[11px] text-zinc-400">
+                        Camera Source (Front Selfie Preferred)
+                      </label>
+                      <select
+                        id="desktop-camera-select"
+                        value={selectedCameraDeviceId}
+                        onChange={(e) => handleManualCameraSelect(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-black text-zinc-200 border border-zinc-800 rounded-lg focus:outline-none focus:border-zinc-600"
+                      >
+                        <option value="">Auto Front Camera (Selfie)</option>
+                        {availableCameras.map((cam) => (
+                          <option key={cam.deviceId} value={cam.deviceId}>
+                            {cam.label}
+                            {cam.isFrontCandidate ? ' (Front)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
                   <button
+                    type="button"
                     onClick={() => handleEnableOrCalibrateTilt(false)}
                     className="w-full py-2 px-3 text-xs font-medium text-zinc-300 bg-zinc-950 hover:text-white border border-zinc-800 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                   >
@@ -1216,6 +1404,7 @@ export default function App() {
                   <span className="text-xs font-semibold text-white">Portrait Optics</span>
                   <div className="flex items-center gap-2">
                     <button
+                      type="button"
                       onClick={() => setReconstructTrigger((n) => n + 1)}
                       className="text-[11px] text-zinc-400 hover:text-white flex items-center gap-1 cursor-pointer"
                     >
@@ -1224,6 +1413,7 @@ export default function App() {
                     </button>
                     <span className="text-zinc-700">·</span>
                     <button
+                      type="button"
                       onClick={handleResetSettings}
                       className="text-[11px] text-zinc-400 hover:text-white flex items-center gap-1 cursor-pointer"
                     >
@@ -1421,6 +1611,7 @@ export default function App() {
                     {(Object.keys(GLYPH_RAMPS) as GlyphRampId[]).map((rampKey) => (
                       <button
                         key={rampKey}
+                        type="button"
                         onClick={() => updateSetting('rampId', rampKey)}
                         className={`px-2.5 py-1.5 text-xs font-medium rounded border text-left truncate cursor-pointer transition-colors ${
                           settings.rampId === rampKey
@@ -1440,6 +1631,7 @@ export default function App() {
             <div className="mt-auto pt-3 border-t border-zinc-900 flex flex-col gap-2">
               <div className="grid grid-cols-2 gap-2">
                 <button
+                  type="button"
                   onClick={handleClearPortrait}
                   title="Release selected media and restore sample portrait"
                   className="py-2 px-2.5 text-xs font-medium text-zinc-300 bg-zinc-900 hover:bg-zinc-800 hover:text-white border border-zinc-800 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
@@ -1449,6 +1641,7 @@ export default function App() {
                 </button>
 
                 <button
+                  type="button"
                   onClick={handleExportPng}
                   className="py-2 px-2.5 text-xs font-medium text-black bg-white hover:bg-zinc-200 rounded-lg transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                 >
@@ -1484,17 +1677,18 @@ export default function App() {
       </main>
 
       {/* =====================================================================
-          MOBILE FLOATING BOTTOM TOOLBAR (Only on screens < 768px)
+          MOBILE NON-OVERLAPPING BOTTOM TOOLBAR (Only on screens < 768px)
           Five comfortable 44px+ touch actions: Choose Media, Tracking, Effects, Settings, Fullscreen
           ===================================================================== */}
       {!hideUI && (
         <nav
           aria-label="Mobile Portrait Controls"
-          className="md:hidden fixed bottom-3 left-3 right-3 z-30 bg-zinc-950/90 backdrop-blur-md border border-zinc-800/90 rounded-2xl px-2 py-1.5 shadow-2xl"
+          className="md:hidden shrink-0 z-30 bg-zinc-950 border-t border-zinc-900 px-2.5 py-1.5"
           style={{ paddingBottom: 'max(0.375rem, env(safe-area-inset-bottom))' }}
         >
           <div className="grid grid-cols-5 gap-1">
             <button
+              type="button"
               onClick={() =>
                 setActiveMobileSheet((prev) => (prev === 'upload' ? null : 'upload'))
               }
@@ -1509,6 +1703,7 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={() =>
                 setActiveMobileSheet((prev) => (prev === 'tracking' ? null : 'tracking'))
               }
@@ -1523,6 +1718,7 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={() =>
                 setActiveMobileSheet((prev) => (prev === 'effects' ? null : 'effects'))
               }
@@ -1537,6 +1733,7 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={() =>
                 setActiveMobileSheet((prev) => (prev === 'settings' ? null : 'settings'))
               }
@@ -1551,6 +1748,7 @@ export default function App() {
             </button>
 
             <button
+              type="button"
               onClick={handleToggleFullscreen}
               className="min-h-[46px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-zinc-300 hover:text-white transition-colors cursor-pointer"
             >
@@ -1591,6 +1789,7 @@ export default function App() {
                   {activeMobileSheet === 'settings' && 'Portrait Settings'}
                 </h2>
                 <button
+                  type="button"
                   onClick={() => setActiveMobileSheet(null)}
                   className="min-h-[36px] px-3 py-1 text-xs font-medium text-black bg-white rounded-lg cursor-pointer"
                 >
@@ -1610,6 +1809,7 @@ export default function App() {
 
                   <div className="grid grid-cols-2 gap-2.5">
                     <button
+                      type="button"
                       onClick={() => photoInputRef.current?.click()}
                       className="min-h-[48px] px-3 py-2.5 text-xs font-medium rounded-xl bg-white text-black flex items-center justify-center gap-2 cursor-pointer"
                     >
@@ -1617,6 +1817,7 @@ export default function App() {
                       Choose Photo
                     </button>
                     <button
+                      type="button"
                       onClick={() => videoInputRef.current?.click()}
                       className="min-h-[48px] px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-white border border-zinc-800 flex items-center justify-center gap-2 cursor-pointer"
                     >
@@ -1642,6 +1843,7 @@ export default function App() {
                   </div>
 
                   <button
+                    type="button"
                     onClick={
                       sourceMode === 'webcam' ? handleStopAllCameras : handleStartLiveAsciiMirror
                     }
@@ -1657,9 +1859,9 @@ export default function App() {
                       {SAMPLE_PORTRAITS.map((sample) => (
                         <button
                           key={sample.id}
-                          onClick={() => {
-                            setActiveSampleId(sample.id);
-                            loadPortraitFromAssetUrl(sample.src);
+                          type="button"
+                          onClick={(e) => {
+                            handleSelectSamplePortrait(sample, e);
                             setActiveMobileSheet(null);
                           }}
                           className={`min-h-[44px] px-3 py-2 text-xs font-medium rounded-xl border transition-colors cursor-pointer ${
@@ -1676,6 +1878,7 @@ export default function App() {
 
                   <div className="grid grid-cols-2 gap-2">
                     <button
+                      type="button"
                       onClick={handleClearPortrait}
                       className="min-h-[46px] px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-zinc-300 border border-zinc-800 flex items-center justify-center gap-1.5 cursor-pointer"
                     >
@@ -1683,6 +1886,7 @@ export default function App() {
                       Clear Portrait
                     </button>
                     <button
+                      type="button"
                       onClick={handleExportPng}
                       className="min-h-[46px] px-3 py-2.5 text-xs font-medium rounded-xl bg-zinc-900 text-zinc-200 border border-zinc-800 flex items-center justify-center gap-1.5 cursor-pointer"
                     >
@@ -1706,6 +1910,7 @@ export default function App() {
                   {/* Primary Live Camera Face Tracking CTA */}
                   {isCameraTrackingActive ? (
                     <button
+                      type="button"
                       onClick={handleDisableCameraTracking}
                       className="min-h-[46px] w-full py-2.5 px-4 text-xs font-medium text-white bg-zinc-900 border border-zinc-700 rounded-xl flex items-center justify-center gap-2 cursor-pointer"
                     >
@@ -1714,6 +1919,7 @@ export default function App() {
                     </button>
                   ) : (
                     <button
+                      type="button"
                       onClick={() => {
                         setActiveMobileSheet(null);
                         handlePromptLiveEyeTracking();
@@ -1725,6 +1931,28 @@ export default function App() {
                     </button>
                   )}
 
+                  {availableCameras.length > 1 && (
+                    <div className="flex flex-col gap-1.5">
+                      <label htmlFor="mobile-camera-select" className="text-xs text-zinc-400">
+                        Camera Source (Front Selfie Preferred)
+                      </label>
+                      <select
+                        id="mobile-camera-select"
+                        value={selectedCameraDeviceId}
+                        onChange={(e) => handleManualCameraSelect(e.target.value)}
+                        className="min-h-[44px] w-full px-3 py-2 text-xs bg-black text-zinc-200 border border-zinc-800 rounded-xl focus:outline-none focus:border-zinc-600"
+                      >
+                        <option value="">Auto Front Camera (Selfie)</option>
+                        {availableCameras.map((cam) => (
+                          <option key={cam.deviceId} value={cam.deviceId}>
+                            {cam.label}
+                            {cam.isFrontCandidate ? ' (Front)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
                   {/* Tracking Mode Grid */}
                   <div className="flex flex-col gap-2">
                     <span className="text-xs text-zinc-400">Tracking Mode</span>
@@ -1732,6 +1960,7 @@ export default function App() {
                       {TRACKING_MODES.map((m) => (
                         <button
                           key={m.id}
+                          type="button"
                           onClick={() => handleSelectTrackingMode(m.id)}
                           className={`min-h-[44px] px-3 py-2 text-xs font-medium rounded-xl border flex items-center gap-2 cursor-pointer ${
                             settings.trackingMode === m.id

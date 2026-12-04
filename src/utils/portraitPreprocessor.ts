@@ -1125,6 +1125,9 @@ function detectSunglassesOrOccludedEyes(
   return checkEyeRegion(landmarks.leftEye) && checkEyeRegion(landmarks.rightEye);
 }
 
+// In-memory cache for built-in studio sample portraits (never stores personal user photos)
+const curatedSampleCache = new Map<string, PreprocessedPortraitBuffers>();
+
 /**
  * Master Portrait Preprocessing Pipeline.
  * Executes once when a photograph is selected:
@@ -1139,25 +1142,44 @@ export async function preprocessStaticPortrait(
   targetH: number,
   activeSampleId: string
 ): Promise<PreprocessedPortraitBuffers> {
-  const isCuratedSample = Boolean(CURATED_PORTRAIT_LANDMARKS[activeSampleId]);
+  // Guard against uninitialized or cleared 0x0 canvas / image sources
+  const rawW =
+    source instanceof HTMLImageElement
+      ? source.naturalWidth || source.width
+      : source.width;
+  const rawH =
+    source instanceof HTMLImageElement
+      ? source.naturalHeight || source.height
+      : source.height;
 
-  // Draw source onto a temporary inspection canvas
-  const srcW =
-    source instanceof HTMLImageElement
-      ? source.naturalWidth || source.width || targetW
-      : source.width || targetW;
-  const srcH =
-    source instanceof HTMLImageElement
-      ? source.naturalHeight || source.height || targetH
-      : source.height || targetH;
+  if (rawW <= 0 || rawH <= 0) {
+    throw new Error('Source image or canvas has zero dimensions.');
+  }
+
+  const isCuratedSample =
+    Boolean(CURATED_PORTRAIT_LANDMARKS[activeSampleId]) &&
+    source instanceof HTMLImageElement &&
+    source.complete &&
+    source.naturalWidth > 0;
+  const sourceUrlKey =
+    source instanceof HTMLImageElement ? source.currentSrc || source.src || activeSampleId : 'canvas';
+  const cacheKey = `${activeSampleId}::${sourceUrlKey}::${targetW}x${targetH}`;
+
+  if (isCuratedSample && curatedSampleCache.has(cacheKey)) {
+    return curatedSampleCache.get(cacheKey)!;
+  }
+
+  const srcW = Math.max(1, rawW);
+  const srcH = Math.max(1, rawH);
 
   const srcCanvas = document.createElement('canvas');
   srcCanvas.width = srcW;
   srcCanvas.height = srcH;
   const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
-  if (srcCtx) {
-    srcCtx.drawImage(source, 0, 0, srcW, srcH);
+  if (!srcCtx) {
+    throw new Error('Could not allocate 2D context for portrait preprocessing.');
   }
+  srcCtx.drawImage(source, 0, 0, srcW, srcH);
 
   // Load self-hosted MediaPipe models if available
   const { segmenter, faceDetector } = await ensureLocalMediaPipeModels();
@@ -1267,6 +1289,15 @@ export async function preprocessStaticPortrait(
     }
   );
 
+  // Safeguard: ensure subjectMask always retains a visible subject region and never blanks the canvas
+  let maskCoverageSum = 0;
+  for (let i = 0; i < segResult.mask.length; i++) {
+    maskCoverageSum += segResult.mask[i];
+  }
+  if (maskCoverageSum / Math.max(1, segResult.mask.length) < 0.05) {
+    segResult.mask.fill(1.0);
+  }
+
   // 5. Build spatial Facial Importance Map [0..1]
   const faceImportanceMask = buildFaceImportanceMask(
     landmarks,
@@ -1284,6 +1315,12 @@ export async function preprocessStaticPortrait(
     targetH
   );
 
+  // Verify non-blank luminance before caching
+  let maxLum = 0;
+  for (let i = 0; i < enhancedLum.length; i += 16) {
+    if (enhancedLum[i] > maxLum) maxLum = enhancedLum[i];
+  }
+
   // 7. Check for dark sunglasses so we never invent artificial eyes behind sunglasses
   const wearingSunglasses = isCuratedSample
     ? false
@@ -1295,7 +1332,7 @@ export async function preprocessStaticPortrait(
   framedCanvas.width = 0;
   framedCanvas.height = 0;
 
-  return {
+  const result: PreprocessedPortraitBuffers = {
     width: targetW,
     height: targetH,
     framedRgba,
@@ -1308,4 +1345,10 @@ export async function preprocessStaticPortrait(
     segmentationSucceeded: segResult.succeeded,
     aspectRatio: targetW / targetH,
   };
+
+  if (isCuratedSample && maxLum > 0.05) {
+    curatedSampleCache.set(cacheKey, result);
+  }
+
+  return result;
 }

@@ -101,6 +101,19 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
   const facePriorityBufferRef = useRef<Float32Array>(new Float32Array(MAX_GRID_CELLS));
   const subjectMaskBufferRef = useRef<Float32Array>(new Float32Array(MAX_GRID_CELLS));
 
+  // Cached static unwarped grid buffers so 96% of cells outside the eye sockets are not recomputed on mouse move
+  const staticLumBufferRef = useRef<Float32Array>(new Float32Array(MAX_GRID_CELLS));
+  const staticEdgeMagBufferRef = useRef<Float32Array>(new Float32Array(MAX_GRID_CELLS));
+  const staticEdgeAngleBufferRef = useRef<Float32Array>(new Float32Array(MAX_GRID_CELLS));
+  const staticCacheKeyRef = useRef<string>('');
+  const lastEyeWarpKeyRef = useRef<string>('');
+  const sourceVersionRef = useRef<number>(0);
+
+  // Adaptive resolution scale (1.0 on capable 60 FPS devices, graceful fallback down to 0.76 on slower hardware)
+  const perfScaleRef = useRef<number>(1.0);
+  const lowFpsStreakRef = useRef<number>(0);
+  const highFpsStreakRef = useRef<number>(0);
+
   const gridDimsRef = useRef<{ cols: number; rows: number }>({ cols: 0, rows: 0 });
   const simTimeRef = useRef<number>(0);
   const lastFrameTimeRef = useRef<number>(performance.now());
@@ -229,6 +242,26 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       mirrorHorizontal: boolean,
       detectLandmarksNow: boolean
     ) => {
+      // Guard against 0x0 or unready media sources so drawImage never throws InvalidStateError
+      if (
+        source instanceof HTMLCanvasElement &&
+        (source.width <= 0 || source.height <= 0)
+      ) {
+        return;
+      }
+      if (
+        source instanceof HTMLImageElement &&
+        (!source.complete || source.naturalWidth <= 0 || source.naturalHeight <= 0)
+      ) {
+        return;
+      }
+      if (
+        source instanceof HTMLVideoElement &&
+        (source.videoWidth <= 0 || source.videoHeight <= 0)
+      ) {
+        return;
+      }
+
       if (!baseSourceCanvasRef.current) {
         const c = document.createElement('canvas');
         c.width = BASE_BUFFER_W;
@@ -247,11 +280,17 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
         bCtx.translate(BASE_BUFFER_W, 0);
         bCtx.scale(-1, 1);
       }
-      bCtx.drawImage(source, 0, 0, BASE_BUFFER_W, BASE_BUFFER_H);
+      try {
+        bCtx.drawImage(source, 0, 0, BASE_BUFFER_W, BASE_BUFFER_H);
+      } catch {
+        bCtx.restore();
+        return;
+      }
       bCtx.restore();
 
       const imgData = bCtx.getImageData(0, 0, BASE_BUFFER_W, BASE_BUFFER_H);
       basePixelDataRef.current = new Uint8ClampedArray(imgData.data);
+      sourceVersionRef.current++;
 
       if (detectLandmarksNow) {
         const curatedOverride =
@@ -266,16 +305,21 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
   useEffect(() => {
     if (sourceMode !== 'portrait') {
       preprocessedRef.current = null;
+      sourceVersionRef.current++;
       return;
     }
 
     let activeImg: HTMLImageElement | HTMLCanvasElement | null = null;
     if (imageSource) {
       if (imageSource instanceof HTMLImageElement) {
-        if (imageSource.complete && imageSource.naturalWidth > 0) {
+        if (imageSource.complete && imageSource.naturalWidth > 0 && imageSource.naturalHeight > 0) {
           activeImg = imageSource;
         }
-      } else {
+      } else if (
+        imageSource instanceof HTMLCanvasElement &&
+        imageSource.width > 0 &&
+        imageSource.height > 0
+      ) {
         activeImg = imageSource;
       }
     }
@@ -284,10 +328,13 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       if (!fallbackCanvasRef.current) {
         fallbackCanvasRef.current = createProceduralFallbackPortrait();
       }
-      activeImg = fallbackCanvasRef.current;
+      preprocessedRef.current = null;
+      cacheHighResPortraitSource(fallbackCanvasRef.current, false, true);
+      return;
     }
 
-    // Immediate synchronous fallback buffer so there is zero blank frame while local AI preprocessing runs
+    // Populate immediate synchronous buffer so there is never a blank frame while local AI preprocessing runs
+    preprocessedRef.current = null;
     cacheHighResPortraitSource(activeImg, false, true);
 
     const jobId = ++preprocessJobIdRef.current;
@@ -302,6 +349,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
         preprocessedRef.current = buffers;
         basePixelDataRef.current = buffers.framedRgba;
         landmarksRef.current = buffers.landmarks;
+        sourceVersionRef.current++;
         onProcessingStateChange?.(false);
 
         const { cols, rows } = gridDimsRef.current;
@@ -313,6 +361,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
         if (cancelled || jobId !== preprocessJobIdRef.current) return;
         // Graceful fallback to original local rendering engine
         preprocessedRef.current = null;
+        sourceVersionRef.current++;
         onProcessingStateChange?.(false);
       });
 
@@ -329,9 +378,10 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
   ]);
 
   /**
-   * Dedicated Pre-ASCII Eye Animation & Sobel Sampling Pipeline:
-   * Source Portrait Buffer -> Facial Landmarks -> Gaze Calculation -> Localized Eye-Region Iris/Pupil Shift
-   * -> Natural Upper/Lower Eyelid Blinking -> Aspect-Preserving Grid Sample -> Sobel Contours -> ASCII Render.
+   * Dedicated Pre-ASCII Eye Animation & Sobel Sampling Pipeline with Static Grid Caching:
+   * - Caches static unwarped portrait luminance, segmentation masks, and 3x3 Sobel edges across the full grid ONCE.
+   * - On mouse / gaze movement, copies the static grid via fast TypedArray.set() and only recomputes
+   *   bilinear iris/pupil warping and 3x3 Sobel inside the two anatomical eye-socket bounding boxes (~4% of cells).
    */
   const buildAnimatedAsciiBuffers = useCallback(
     (
@@ -341,11 +391,14 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       gazeY: number,
       blinkClosure: number,
       sourceW: number,
-      sourceH: number
+      sourceH: number,
+      currentSettings: EngineSettings,
+      currentSourceMode: SourceMode
     ) => {
       const baseData = basePixelDataRef.current;
       if (!baseData) return;
 
+      const totalCells = cols * rows;
       const cellAspect = 0.58;
       const gridVisualAspect = (cols * cellAspect) / Math.max(1, rows);
       const mediaAspect = sourceW / Math.max(1, sourceH);
@@ -375,123 +428,268 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       const edgeAngle = edgeAngleBufferRef.current;
       const facePriorityBuf = facePriorityBufferRef.current;
       const subjectMaskBuf = subjectMaskBufferRef.current;
-      const pre = sourceMode === 'portrait' ? preprocessedRef.current : null;
+      const staticLum = staticLumBufferRef.current;
+      const staticEdgeMag = staticEdgeMagBufferRef.current;
+      const staticEdgeAngle = staticEdgeAngleBufferRef.current;
+
+      const pre = currentSourceMode === 'portrait' ? preprocessedRef.current : null;
       const landmarks = pre ? pre.landmarks : landmarksRef.current;
       const eyes: EyeAnatomy[] = [landmarks.leftEye, landmarks.rightEye];
 
-      // Maximum anatomical iris travel inside the palpebral fissure (scaled by user Eye Movement Range)
-      // Disabled if subject is wearing dark sunglasses so artificial eyes are never invented behind dark lenses
-      const rangeScale = settings.eyeMovementRange;
+      const rangeScale = currentSettings.eyeMovementRange;
       const enableEyeWarp =
-        settings.eyeTrackingEnabled &&
-        sourceMode === 'portrait' &&
+        currentSettings.eyeTrackingEnabled &&
+        currentSourceMode === 'portrait' &&
         !(pre && pre.wearingSunglasses);
 
-      // Step 1: Sample every ASCII grid cell from the high-res portrait buffer with localized iris & eyelid warp
-      for (let row = 0; row < rows; row++) {
-        // Normalized vertical coordinate inside the portrait image [0..1]
+      // Helper to bilinearly sample a single cell (col, row) without eye warp
+      const sampleStaticCell = (col: number, row: number, idx: number) => {
+        const imgU = (col - offsetX) / Math.max(1, drawW);
         const imgV = (row - offsetY) / Math.max(1, drawH);
 
-        for (let col = 0; col < cols; col++) {
-          const idx = row * cols + col;
-          const imgU = (col - offsetX) / Math.max(1, drawW);
+        if (imgU < 0 || imgU >= 1 || imgV < 0 || imgV >= 1) {
+          staticLum[idx] = 0;
+          facePriorityBuf[idx] = 0;
+          subjectMaskBuf[idx] = 0;
+          return;
+        }
 
-          if (imgU < 0 || imgU >= 1 || imgV < 0 || imgV >= 1) {
-            lum[idx] = 0;
-            facePriorityBuf[idx] = 0;
-            subjectMaskBuf[idx] = 0;
-            continue;
+        const bx = Math.max(0, Math.min(BASE_BUFFER_W - 1.001, imgU * (BASE_BUFFER_W - 1)));
+        const by = Math.max(0, Math.min(BASE_BUFFER_H - 1.001, imgV * (BASE_BUFFER_H - 1)));
+        const x0 = Math.floor(bx);
+        const y0 = Math.floor(by);
+        const x1 = Math.min(BASE_BUFFER_W - 1, x0 + 1);
+        const y1 = Math.min(BASE_BUFFER_H - 1, y0 + 1);
+        const fx = bx - x0;
+        const fy = by - y0;
+
+        const idx00 = y0 * BASE_BUFFER_W + x0;
+        const idx10 = y0 * BASE_BUFFER_W + x1;
+        const idx01 = y1 * BASE_BUFFER_W + x0;
+        const idx11 = y1 * BASE_BUFFER_W + x1;
+
+        let cellLum = 0;
+        let subjectAlpha = 1.0;
+        let facePriority = 0.5;
+
+        if (pre) {
+          const activeLumArray = currentSettings.autoEnhance ? pre.enhancedLum : pre.rawLum;
+          const l0 = activeLumArray[idx00] + fx * (activeLumArray[idx10] - activeLumArray[idx00]);
+          const l1 = activeLumArray[idx01] + fx * (activeLumArray[idx11] - activeLumArray[idx01]);
+          cellLum = l0 + fy * (l1 - l0);
+
+          const m0 = pre.subjectMask[idx00] + fx * (pre.subjectMask[idx10] - pre.subjectMask[idx00]);
+          const m1 = pre.subjectMask[idx01] + fx * (pre.subjectMask[idx11] - pre.subjectMask[idx01]);
+          subjectAlpha = m0 + fy * (m1 - m0);
+
+          const fp0 =
+            pre.faceImportanceMask[idx00] +
+            fx * (pre.faceImportanceMask[idx10] - pre.faceImportanceMask[idx00]);
+          const fp1 =
+            pre.faceImportanceMask[idx01] +
+            fx * (pre.faceImportanceMask[idx11] - pre.faceImportanceMask[idx01]);
+          facePriority = fp0 + fy * (fp1 - fp0);
+
+          if (currentSettings.backgroundMode === 'auto_remove') {
+            cellLum *= subjectAlpha;
+          } else if (currentSettings.backgroundMode === 'dim') {
+            cellLum *= 0.16 + 0.84 * subjectAlpha;
           }
+        } else {
+          const p00 = idx00 * 4;
+          const p10 = idx10 * 4;
+          const p01 = idx01 * 4;
+          const p11 = idx11 * 4;
+
+          const lumAt = (p: number) =>
+            ((0.2126 * baseData[p] + 0.7152 * baseData[p + 1] + 0.0722 * baseData[p + 2]) /
+              255) *
+            (baseData[p + 3] / 255);
+
+          const l0 = lumAt(p00) + fx * (lumAt(p10) - lumAt(p00));
+          const l1 = lumAt(p01) + fx * (lumAt(p11) - lumAt(p01));
+          cellLum = l0 + fy * (l1 - l0);
+        }
+
+        staticLum[idx] = Math.max(0, Math.min(1, cellLum));
+        facePriorityBuf[idx] = facePriority;
+        subjectMaskBuf[idx] = subjectAlpha;
+      };
+
+      const staticCacheKey = `${cols}x${rows}:${sourceW}x${sourceH}:${currentSourceMode}:${
+        currentSettings.autoEnhance ? 1 : 0
+      }:${currentSettings.backgroundMode}:${sourceVersionRef.current}`;
+
+      // Rebuild static base grid only when portrait source, resolution, or preprocessing mode changes
+      if (staticCacheKeyRef.current !== staticCacheKey) {
+        for (let row = 0; row < rows; row++) {
+          for (let col = 0; col < cols; col++) {
+            sampleStaticCell(col, row, row * cols + col);
+          }
+        }
+
+        for (let y = 0; y < rows; y++) {
+          for (let x = 0; x < cols; x++) {
+            const idx = y * cols + x;
+            if (x === 0 || x === cols - 1 || y === 0 || y === rows - 1) {
+              staticEdgeMag[idx] = 0;
+              staticEdgeAngle[idx] = 0;
+              continue;
+            }
+
+            const tl = staticLum[(y - 1) * cols + (x - 1)];
+            const tc = staticLum[(y - 1) * cols + x];
+            const tr = staticLum[(y - 1) * cols + (x + 1)];
+            const ml = staticLum[y * cols + (x - 1)];
+            const mr = staticLum[y * cols + (x + 1)];
+            const bl = staticLum[(y + 1) * cols + (x - 1)];
+            const bc = staticLum[(y + 1) * cols + x];
+            const br = staticLum[(y + 1) * cols + (x + 1)];
+
+            const gx = -tl - 2 * ml - bl + tr + 2 * mr + br;
+            const gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+
+            staticEdgeMag[idx] = Math.min(1.0, Math.sqrt(gx * gx + gy * gy) * 1.35);
+            staticEdgeAngle[idx] = Math.atan2(gy, gx);
+          }
+        }
+
+        staticCacheKeyRef.current = staticCacheKey;
+        lastEyeWarpKeyRef.current = '';
+      }
+
+      // Check if quantized eye gaze + blink state is identical to previous frame
+      const eyeWarpKey = enableEyeWarp
+        ? `${staticCacheKey}:${Math.round(gazeX * 360)}:${Math.round(gazeY * 360)}:${Math.round(
+            blinkClosure * 240
+          )}:${rangeScale.toFixed(2)}`
+        : `${staticCacheKey}:no_warp`;
+
+      if (lastEyeWarpKeyRef.current === eyeWarpKey) {
+        return;
+      }
+      lastEyeWarpKeyRef.current = eyeWarpKey;
+
+      // Fast native TypedArray copy of the precomputed static grid
+      lum.set(staticLum.subarray(0, totalCells));
+      edgeMag.set(staticEdgeMag.subarray(0, totalCells));
+      edgeAngle.set(staticEdgeAngle.subarray(0, totalCells));
+
+      if (!enableEyeWarp) {
+        return;
+      }
+
+      // Compute localized bounding box around both eyes in grid coordinates (~4% of total cells)
+      const minEyeU = Math.max(
+        0,
+        Math.min(eyes[0].x - eyes[0].rx * 1.45, eyes[1].x - eyes[1].rx * 1.45)
+      );
+      const maxEyeU = Math.min(
+        1,
+        Math.max(eyes[0].x + eyes[0].rx * 1.45, eyes[1].x + eyes[1].rx * 1.45)
+      );
+      const minEyeV = Math.max(
+        0,
+        Math.min(eyes[0].y - eyes[0].ry * 1.75, eyes[1].y - eyes[1].ry * 1.75)
+      );
+      const maxEyeV = Math.min(
+        1,
+        Math.max(eyes[0].y + eyes[0].ry * 1.75, eyes[1].y + eyes[1].ry * 1.75)
+      );
+
+      const colStart = Math.max(1, Math.floor(offsetX + minEyeU * drawW) - 2);
+      const colEnd = Math.min(cols - 2, Math.ceil(offsetX + maxEyeU * drawW) + 2);
+      const rowStart = Math.max(1, Math.floor(offsetY + minEyeV * drawH) - 2);
+      const rowEnd = Math.min(rows - 2, Math.ceil(offsetY + maxEyeV * drawH) + 2);
+
+      // Step 1: Re-sample only the localized eye-region cells with iris shift, sclera reveal, catchlight & blink
+      for (let row = rowStart; row <= rowEnd; row++) {
+        const imgV = (row - offsetY) / Math.max(1, drawH);
+        if (imgV < 0 || imgV >= 1) continue;
+
+        for (let col = colStart; col <= colEnd; col++) {
+          const imgU = (col - offsetX) / Math.max(1, drawW);
+          if (imgU < 0 || imgU >= 1) continue;
 
           let sampleU = imgU;
           let sampleV = imgV;
           let eyelidShadowMultiplier = 1.0;
           let scleraRevealBoost = 0.0;
           let catchlightSparkle = 0.0;
+          let insideEyeRegion = false;
 
-          if (enableEyeWarp) {
-            for (let e = 0; e < 2; e++) {
-              const eye = eyes[e];
-              // Almond palpebral fissure boundary in normalized image space
-              const dx = imgU - eye.x;
-              const dy = imgV - eye.y;
-              const cosA = Math.cos(-eye.angle);
-              const sinA = Math.sin(-eye.angle);
-              const rotX = dx * cosA - dy * sinA;
-              const rotY = dx * sinA + dy * cosA;
+          for (let e = 0; e < 2; e++) {
+            const eye = eyes[e];
+            const dx = imgU - eye.x;
+            const dy = imgV - eye.y;
+            const cosA = Math.cos(-eye.angle);
+            const sinA = Math.sin(-eye.angle);
+            const rotX = dx * cosA - dy * sinA;
+            const rotY = dx * sinA + dy * cosA;
 
-              // Almond shape: upper lid arch is slightly fuller than lower lid, outer corners taper smoothly
-              const normX = rotX / eye.rx;
-              const horizontalArch = Math.max(0, 1.0 - normX * normX);
-              const effectiveRy = eye.ry * (0.35 + 0.65 * Math.sqrt(horizontalArch));
-              const normY = rotY / Math.max(0.004, effectiveRy);
-              const fissureDistSq = normX * normX + normY * normY;
+            const normX = rotX / eye.rx;
+            if (Math.abs(normX) > 1.2) continue;
 
-              if (fissureDistSq < 1.25) {
-                // Smooth C2 boundary mask that is 1.0 at the center of the open eye and 0.0 at the eyelid edges & corners
-                const innerMask = Math.max(0, 1.0 - fissureDistSq);
-                const smoothEyeMask = innerMask * innerMask * (3.0 - 2.0 * innerMask);
+            const horizontalArch = Math.max(0, 1.0 - normX * normX);
+            const effectiveRy = eye.ry * (0.35 + 0.65 * Math.sqrt(horizontalArch));
+            const normY = rotY / Math.max(0.004, effectiveRy);
+            const fissureDistSq = normX * normX + normY * normY;
 
-                // Coordinated binocular iris travel limited strictly to anatomical eye geometry
-                const maxShiftU = eye.rx * 0.44 * rangeScale;
-                const maxShiftV = eye.ry * 0.48 * rangeScale;
-                const shiftU = Math.max(-eye.rx * 0.62, Math.min(eye.rx * 0.62, gazeX * maxShiftU));
-                const shiftV = Math.max(-eye.ry * 0.65, Math.min(eye.ry * 0.65, gazeY * maxShiftV));
+            if (fissureDistSq < 1.25) {
+              insideEyeRegion = true;
+              const innerMask = Math.max(0, 1.0 - fissureDistSq);
+              const smoothEyeMask = innerMask * innerMask * (3.0 - 2.0 * innerMask);
 
-                // Inverse-map the iris texture so the dark pupil, iris ring, and specular catchlight move toward (gazeX, gazeY)
-                // while the eyelids, eyelashes, and eye corners remain anchored in place
-                sampleU = imgU - shiftU * smoothEyeMask;
-                sampleV = imgV - shiftV * smoothEyeMask;
+              const maxShiftU = eye.rx * 0.44 * rangeScale;
+              const maxShiftV = eye.ry * 0.48 * rangeScale;
+              const shiftU = Math.max(-eye.rx * 0.62, Math.min(eye.rx * 0.62, gazeX * maxShiftU));
+              const shiftV = Math.max(-eye.ry * 0.65, Math.min(eye.ry * 0.65, gazeY * maxShiftV));
 
-                // Distance from the shifted iris center
-                const shiftedDx = (imgU - (eye.x + shiftU * 0.82)) / eye.irisRadius;
-                const shiftedDy = (imgV - (eye.y + shiftV * 0.82)) / (eye.irisRadius * 0.92);
-                const shiftedIrisDistSq = shiftedDx * shiftedDx + shiftedDy * shiftedDy;
+              sampleU = imgU - shiftU * smoothEyeMask;
+              sampleV = imgV - shiftV * smoothEyeMask;
 
-                // Distance from the original unshifted iris position
-                const origDx = (imgU - eye.x) / eye.irisRadius;
-                const origDy = (imgV - eye.y) / (eye.irisRadius * 0.92);
-                const origIrisDistSq = origDx * origDx + origDy * origDy;
+              const shiftedDx = (imgU - (eye.x + shiftU * 0.82)) / eye.irisRadius;
+              const shiftedDy = (imgV - (eye.y + shiftV * 0.82)) / (eye.irisRadius * 0.92);
+              const shiftedIrisDistSq = shiftedDx * shiftedDx + shiftedDy * shiftedDy;
 
-                // When the iris shifts to one side, the opposite side of the eye socket reveals bright sclera (white of the eye)
-                if (origIrisDistSq < 1.05 && shiftedIrisDistSq > 0.92 && fissureDistSq < 0.82) {
-                  const revealStrength =
-                    Math.min(1.0, (shiftedIrisDistSq - 0.92) * 1.4) *
-                    (1.0 - origIrisDistSq / 1.05) *
-                    smoothEyeMask;
-                  scleraRevealBoost = revealStrength * 0.34;
+              const origDx = (imgU - eye.x) / eye.irisRadius;
+              const origDy = (imgV - eye.y) / (eye.irisRadius * 0.92);
+              const origIrisDistSq = origDx * origDx + origDy * origDy;
+
+              if (origIrisDistSq < 1.05 && shiftedIrisDistSq > 0.92 && fissureDistSq < 0.82) {
+                const revealStrength =
+                  Math.min(1.0, (shiftedIrisDistSq - 0.92) * 1.4) *
+                  (1.0 - origIrisDistSq / 1.05) *
+                  smoothEyeMask;
+                scleraRevealBoost = revealStrength * 0.34;
+              }
+
+              if (shiftedIrisDistSq < 0.85 && fissureDistSq < 0.9) {
+                const clDx = shiftedDx + 0.28 - gazeX * 0.08;
+                const clDy = shiftedDy + 0.28 - gazeY * 0.08;
+                const clDistSq = clDx * clDx + clDy * clDy;
+                if (clDistSq < 0.16 && blinkClosure < 0.35) {
+                  catchlightSparkle = (1.0 - clDistSq / 0.16) * 0.42;
                 }
+              }
 
-                // Enhance the moving iris core contrast and living specular catchlight so the gaze direction is unmistakably legible in ASCII
-                if (shiftedIrisDistSq < 0.85 && fissureDistSq < 0.9) {
-                  // Living catchlight positioned on the upper-left quadrant of the moving iris
-                  const clDx = shiftedDx + 0.28 - gazeX * 0.08;
-                  const clDy = shiftedDy + 0.28 - gazeY * 0.08;
-                  const clDistSq = clDx * clDx + clDy * clDy;
-                  if (clDistSq < 0.16 && blinkClosure < 0.35) {
-                    catchlightSparkle = (1.0 - clDistSq / 0.16) * 0.42;
-                  }
-                }
-
-                // Natural upper and lower eyelid closure during blinking
-                if (blinkClosure > 0.01 && fissureDistSq < 1.05) {
-                  // Upper lid sweeps down 82% of the fissure; lower lid rises 18%
-                  const upperLidEdge = -1.0 + blinkClosure * 1.75;
-                  const lowerLidEdge = 1.0 - blinkClosure * 0.35;
-                  if (normY < upperLidEdge || normY > lowerLidEdge) {
-                    // Sample eyelid skin texture from just above the upper lid crease + subtle lash line shadow
-                    sampleV = Math.max(0.01, eye.y - eye.ry * 1.35);
-                    const creaseProximity = Math.abs(normY - upperLidEdge);
-                    eyelidShadowMultiplier = creaseProximity < 0.22 ? 0.25 : 0.68;
-                    catchlightSparkle = 0;
-                    scleraRevealBoost = 0;
-                  }
+              if (blinkClosure > 0.01 && fissureDistSq < 1.05) {
+                const upperLidEdge = -1.0 + blinkClosure * 1.75;
+                const lowerLidEdge = 1.0 - blinkClosure * 0.35;
+                if (normY < upperLidEdge || normY > lowerLidEdge) {
+                  sampleV = Math.max(0.01, eye.y - eye.ry * 1.35);
+                  const creaseProximity = Math.abs(normY - upperLidEdge);
+                  eyelidShadowMultiplier = creaseProximity < 0.22 ? 0.25 : 0.68;
+                  catchlightSparkle = 0;
+                  scleraRevealBoost = 0;
                 }
               }
             }
           }
 
-          // Bilinear sample from the cached high-resolution portrait buffer (360x460)
+          if (!insideEyeRegion) continue;
+
+          const idx = row * cols + col;
           const bx = Math.max(0, Math.min(BASE_BUFFER_W - 1.001, sampleU * (BASE_BUFFER_W - 1)));
           const by = Math.max(0, Math.min(BASE_BUFFER_H - 1.001, sampleV * (BASE_BUFFER_H - 1)));
           const x0 = Math.floor(bx);
@@ -507,41 +705,13 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
           const idx11 = y1 * BASE_BUFFER_W + x1;
 
           let cellLum = 0;
-          let subjectAlpha = 1.0;
-          let facePriority = 0.5;
+          const subjectAlpha = subjectMaskBuf[idx];
 
           if (pre) {
-            const activeLumArray = settings.autoEnhance ? pre.enhancedLum : pre.rawLum;
+            const activeLumArray = currentSettings.autoEnhance ? pre.enhancedLum : pre.rawLum;
             const l0 = activeLumArray[idx00] + fx * (activeLumArray[idx10] - activeLumArray[idx00]);
             const l1 = activeLumArray[idx01] + fx * (activeLumArray[idx11] - activeLumArray[idx01]);
             cellLum = l0 + fy * (l1 - l0);
-
-            // Sample unwarped subject segmentation mask & facial priority at (imgU, imgV)
-            const ux = Math.max(0, Math.min(BASE_BUFFER_W - 1.001, imgU * (BASE_BUFFER_W - 1)));
-            const uy = Math.max(0, Math.min(BASE_BUFFER_H - 1.001, imgV * (BASE_BUFFER_H - 1)));
-            const ux0 = Math.floor(ux);
-            const uy0 = Math.floor(uy);
-            const ux1 = Math.min(BASE_BUFFER_W - 1, ux0 + 1);
-            const uy1 = Math.min(BASE_BUFFER_H - 1, uy0 + 1);
-            const ufx = ux - ux0;
-            const ufy = uy - uy0;
-
-            const u00 = uy0 * BASE_BUFFER_W + ux0;
-            const u10 = uy0 * BASE_BUFFER_W + ux1;
-            const u01 = uy1 * BASE_BUFFER_W + ux0;
-            const u11 = uy1 * BASE_BUFFER_W + ux1;
-
-            const m0 = pre.subjectMask[u00] + ufx * (pre.subjectMask[u10] - pre.subjectMask[u00]);
-            const m1 = pre.subjectMask[u01] + ufx * (pre.subjectMask[u11] - pre.subjectMask[u01]);
-            subjectAlpha = m0 + ufy * (m1 - m0);
-
-            const fp0 =
-              pre.faceImportanceMask[u00] +
-              ufx * (pre.faceImportanceMask[u10] - pre.faceImportanceMask[u00]);
-            const fp1 =
-              pre.faceImportanceMask[u01] +
-              ufx * (pre.faceImportanceMask[u11] - pre.faceImportanceMask[u01]);
-            facePriority = fp0 + ufy * (fp1 - fp0);
           } else {
             const p00 = idx00 * 4;
             const p10 = idx10 * 4;
@@ -560,33 +730,22 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
 
           cellLum = (cellLum + scleraRevealBoost) * eyelidShadowMultiplier + catchlightSparkle;
 
-          // Apply selected Background Mode (Auto Remove, Dim Background, or Original Background)
           if (pre) {
-            if (settings.backgroundMode === 'auto_remove') {
+            if (currentSettings.backgroundMode === 'auto_remove') {
               cellLum *= subjectAlpha;
-            } else if (settings.backgroundMode === 'dim') {
-              // Reduce background brightness by 84% while keeping the main subject at 100% clarity
-              const dimFactor = 0.16 + 0.84 * subjectAlpha;
-              cellLum *= dimFactor;
+            } else if (currentSettings.backgroundMode === 'dim') {
+              cellLum *= 0.16 + 0.84 * subjectAlpha;
             }
           }
 
           lum[idx] = Math.max(0, Math.min(1, cellLum));
-          facePriorityBuf[idx] = facePriority;
-          subjectMaskBuf[idx] = subjectAlpha;
         }
       }
 
-      // Step 2: Compute 3x3 Sobel directional contours on the eye-warped buffer
-      for (let y = 0; y < rows; y++) {
-        for (let x = 0; x < cols; x++) {
+      // Step 2: Recompute 3x3 Sobel directional contours only within the localized eye-region bounding box
+      for (let y = rowStart; y <= rowEnd; y++) {
+        for (let x = colStart; x <= colEnd; x++) {
           const idx = y * cols + x;
-          if (x === 0 || x === cols - 1 || y === 0 || y === rows - 1) {
-            edgeMag[idx] = 0;
-            edgeAngle[idx] = 0;
-            continue;
-          }
-
           const tl = lum[(y - 1) * cols + (x - 1)];
           const tc = lum[(y - 1) * cols + x];
           const tr = lum[(y - 1) * cols + (x + 1)];
@@ -604,16 +763,43 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
         }
       }
     },
-    [
-      settings.eyeTrackingEnabled,
-      settings.eyeMovementRange,
-      settings.autoEnhance,
-      settings.backgroundMode,
-      sourceMode,
-    ]
+    []
   );
 
-  // Main 60fps requestAnimationFrame rendering loop
+  // Keep latest props in a ref so the persistent 60 FPS requestAnimationFrame loop never tears down on React re-renders
+  const latestPropsRef = useRef({
+    sourceMode,
+    isPlaying,
+    settings,
+    imageSource,
+    videoElement,
+    cameraTracker,
+    tiltTracker,
+    isCameraTrackingActive,
+    isTiltTrackingActive,
+    cacheHighResPortraitSource,
+    buildAnimatedAsciiBuffers,
+    onStatsUpdate,
+  });
+
+  useEffect(() => {
+    latestPropsRef.current = {
+      sourceMode,
+      isPlaying,
+      settings,
+      imageSource,
+      videoElement,
+      cameraTracker,
+      tiltTracker,
+      isCameraTrackingActive,
+      isTiltTrackingActive,
+      cacheHighResPortraitSource,
+      buildAnimatedAsciiBuffers,
+      onStatsUpdate,
+    };
+  });
+
+  // Main persistent 60fps requestAnimationFrame rendering loop
   useEffect(() => {
     let animationFrameId: number;
     const prefersReducedMotion =
@@ -621,11 +807,26 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
     const renderLoop = (now: number) => {
+      const {
+        sourceMode: curSourceMode,
+        isPlaying: curIsPlaying,
+        settings: curSettings,
+        imageSource: curImageSource,
+        videoElement: curVideoElement,
+        cameraTracker: curCameraTracker,
+        tiltTracker: curTiltTracker,
+        isCameraTrackingActive: curCameraActive,
+        isTiltTrackingActive: curTiltActive,
+        cacheHighResPortraitSource: curCacheSource,
+        buildAnimatedAsciiBuffers: curBuildBuffers,
+        onStatsUpdate: curOnStatsUpdate,
+      } = latestPropsRef.current;
+
       const dt = Math.min(0.05, Math.max(0.001, (now - lastFrameTimeRef.current) * 0.001));
       lastFrameTimeRef.current = now;
 
-      const speedMult = prefersReducedMotion ? 0.35 : settings.animationSpeed;
-      if (isPlaying) {
+      const speedMult = prefersReducedMotion ? 0.35 : curSettings.animationSpeed;
+      if (curIsPlaying) {
         simTimeRef.current += dt * speedMult;
       }
       const t = simTimeRef.current;
@@ -642,7 +843,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
         return;
       }
 
-      // Adaptive DPR limit for mobile battery & framerate stability
+      // Adaptive DPR & performance scaling for smooth 60 FPS on capable devices and graceful fallback on slower devices
       const isMobileViewport = window.innerWidth < 768;
       const dpr = Math.min(window.devicePixelRatio || 1, isMobileViewport ? 1.65 : 2.0);
       const rect = canvas.getBoundingClientRect();
@@ -655,7 +856,8 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       }
 
       const cellAspect = 0.58;
-      const scaledCharH = Math.max(4.5, settings.characterSize * dpr);
+      const perfScale = perfScaleRef.current;
+      const scaledCharH = Math.max(4.5, (curSettings.characterSize * dpr) / perfScale);
       const scaledCharW = scaledCharH * cellAspect;
 
       let cols = Math.max(54, Math.min(260, Math.floor(targetW / scaledCharW)));
@@ -673,22 +875,34 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       let srcW = 600;
       let srcH = 800;
 
-      if ((sourceMode === 'webcam' || sourceMode === 'video') && videoElement && videoElement.readyState >= 2) {
-        srcW = videoElement.videoWidth || 640;
-        srcH = videoElement.videoHeight || 480;
-        if (isPlaying) {
-          cacheHighResPortraitSource(videoElement, sourceMode === 'webcam', false);
+      if (
+        (curSourceMode === 'webcam' || curSourceMode === 'video') &&
+        curVideoElement &&
+        curVideoElement.readyState >= 2
+      ) {
+        srcW = curVideoElement.videoWidth || 640;
+        srcH = curVideoElement.videoHeight || 480;
+        if (curIsPlaying) {
+          curCacheSource(curVideoElement, curSourceMode === 'webcam', false);
         }
-      } else if (sourceMode === 'portrait' && preprocessedRef.current) {
+      } else if (curSourceMode === 'portrait' && preprocessedRef.current) {
         srcW = preprocessedRef.current.width;
         srcH = preprocessedRef.current.height;
-      } else if (imageSource) {
-        if (imageSource instanceof HTMLImageElement && imageSource.complete && imageSource.naturalWidth > 0) {
-          srcW = imageSource.naturalWidth;
-          srcH = imageSource.naturalHeight;
-        } else if (imageSource instanceof HTMLCanvasElement) {
-          srcW = imageSource.width;
-          srcH = imageSource.height;
+      } else if (curImageSource) {
+        if (
+          curImageSource instanceof HTMLImageElement &&
+          curImageSource.complete &&
+          curImageSource.naturalWidth > 0
+        ) {
+          srcW = curImageSource.naturalWidth;
+          srcH = curImageSource.naturalHeight;
+        } else if (
+          curImageSource instanceof HTMLCanvasElement &&
+          curImageSource.width > 0 &&
+          curImageSource.height > 0
+        ) {
+          srcW = curImageSource.width;
+          srcH = curImageSource.height;
         }
       }
 
@@ -698,8 +912,8 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       const pState = pointerStateRef.current;
       const idleOutput = autonomousGazeRef.current.update(
         t,
-        settings.naturalBlinking && isPlaying,
-        settings.idleAnimationEnabled && isPlaying
+        curSettings.naturalBlinking && curIsPlaying,
+        curSettings.idleAnimationEnabled && curIsPlaying
       );
 
       // Compute normalized gaze target from a screen coordinate relative to the portrait's eye line
@@ -717,8 +931,8 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
         const normDy = (clientYInCanvas - eyeCanvasY) / Math.max(120, rect.height * 0.32);
 
         return {
-          x: Math.max(-1, Math.min(1, normDx * settings.eyeSensitivity)),
-          y: Math.max(-1, Math.min(1, normDy * settings.eyeSensitivity)),
+          x: Math.max(-1, Math.min(1, normDx * curSettings.eyeSensitivity)),
+          y: Math.max(-1, Math.min(1, normDy * curSettings.eyeSensitivity)),
         };
       };
 
@@ -728,13 +942,13 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
 
       const touchRecentlyReleased = now - pState.lastTouchReleaseMs < 650;
       const mouseRecentlyMoved = pState.mouseActive && now - pState.lastMouseMoveMs < 3200;
-      const camTarget = cameraTracker.getViewerGazeTarget(now);
+      const camTarget = curCameraTracker.getViewerGazeTarget(now);
 
-      if (!settings.eyeTrackingEnabled || settings.trackingMode === 'off') {
+      if (!curSettings.eyeTrackingEnabled || curSettings.trackingMode === 'off') {
         targetGazeX = 0;
         targetGazeY = 0;
         activeTrackingSource = 'Tracking off';
-      } else if (settings.trackingMode === 'touch') {
+      } else if (curSettings.trackingMode === 'touch') {
         if (pState.touchActive || touchRecentlyReleased) {
           const g = screenPointToNormalizedGaze(pState.touchX, pState.touchY);
           targetGazeX = g.x;
@@ -745,7 +959,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
           targetGazeY = idleOutput.y;
           activeTrackingSource = 'Natural idle mode';
         }
-      } else if (settings.trackingMode === 'mouse') {
+      } else if (curSettings.trackingMode === 'mouse') {
         if (pState.mouseActive) {
           const g = screenPointToNormalizedGaze(pState.mouseX, pState.mouseY);
           targetGazeX = g.x;
@@ -756,28 +970,28 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
           targetGazeY = idleOutput.y;
           activeTrackingSource = 'Natural idle mode';
         }
-      } else if (settings.trackingMode === 'camera') {
-        if (isCameraTrackingActive && camTarget.detected) {
-          targetGazeX = Math.max(-1, Math.min(1, camTarget.x * settings.eyeSensitivity));
-          targetGazeY = Math.max(-1, Math.min(1, camTarget.y * settings.eyeSensitivity));
+      } else if (curSettings.trackingMode === 'camera') {
+        if (curCameraActive && camTarget.detected) {
+          targetGazeX = Math.max(-1, Math.min(1, camTarget.x * curSettings.eyeSensitivity));
+          targetGazeY = Math.max(-1, Math.min(1, camTarget.y * curSettings.eyeSensitivity));
           activeTrackingSource = 'Following you';
         } else {
           targetGazeX = idleOutput.x;
           targetGazeY = idleOutput.y;
           activeTrackingSource = 'Natural idle mode';
         }
-      } else if (settings.trackingMode === 'tilt') {
-        if (isTiltTrackingActive && tiltTracker.isAvailable()) {
-          const tiltG = tiltTracker.getTiltGaze();
-          targetGazeX = Math.max(-1, Math.min(1, tiltG.x * settings.eyeSensitivity));
-          targetGazeY = Math.max(-1, Math.min(1, tiltG.y * settings.eyeSensitivity));
+      } else if (curSettings.trackingMode === 'tilt') {
+        if (curTiltActive && curTiltTracker.isAvailable()) {
+          const tiltG = curTiltTracker.getTiltGaze();
+          targetGazeX = Math.max(-1, Math.min(1, tiltG.x * curSettings.eyeSensitivity));
+          targetGazeY = Math.max(-1, Math.min(1, tiltG.y * curSettings.eyeSensitivity));
           activeTrackingSource = 'Following phone movement';
         } else {
           targetGazeX = idleOutput.x;
           targetGazeY = idleOutput.y;
           activeTrackingSource = 'Natural idle mode';
         }
-      } else if (settings.trackingMode === 'autonomous') {
+      } else if (curSettings.trackingMode === 'autonomous') {
         targetGazeX = idleOutput.x;
         targetGazeY = idleOutput.y;
         activeTrackingSource = 'Natural idle mode';
@@ -794,14 +1008,14 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
           targetGazeX = g.x;
           targetGazeY = g.y;
           activeTrackingSource = 'Following cursor';
-        } else if (isCameraTrackingActive && camTarget.detected) {
-          targetGazeX = Math.max(-1, Math.min(1, camTarget.x * settings.eyeSensitivity));
-          targetGazeY = Math.max(-1, Math.min(1, camTarget.y * settings.eyeSensitivity));
+        } else if (curCameraActive && camTarget.detected) {
+          targetGazeX = Math.max(-1, Math.min(1, camTarget.x * curSettings.eyeSensitivity));
+          targetGazeY = Math.max(-1, Math.min(1, camTarget.y * curSettings.eyeSensitivity));
           activeTrackingSource = 'Following you';
-        } else if (isTiltTrackingActive && tiltTracker.isAvailable()) {
-          const tiltG = tiltTracker.getTiltGaze();
-          targetGazeX = Math.max(-1, Math.min(1, tiltG.x * settings.eyeSensitivity));
-          targetGazeY = Math.max(-1, Math.min(1, tiltG.y * settings.eyeSensitivity));
+        } else if (curTiltActive && curTiltTracker.isAvailable()) {
+          const tiltG = curTiltTracker.getTiltGaze();
+          targetGazeX = Math.max(-1, Math.min(1, tiltG.x * curSettings.eyeSensitivity));
+          targetGazeY = Math.max(-1, Math.min(1, tiltG.y * curSettings.eyeSensitivity));
           activeTrackingSource = 'Following phone movement';
         } else if (pState.mouseActive && !isMobileViewport) {
           const g = screenPointToNormalizedGaze(pState.mouseX, pState.mouseY);
@@ -815,28 +1029,30 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
         }
       }
 
-      // Exponential critically-damped interpolation for lifelike ocular pursuit & saccades
-      const smoothingRate = Math.min(1.0, dt * 11.5);
+      // True frame-rate-independent exponential interpolation (1 - exp(-dt * rate)) for responsive, natural ocular pursuit
+      const smoothingRate = 1.0 - Math.exp(-dt * 18.0);
       smoothedGazeRef.current.x += (targetGazeX - smoothedGazeRef.current.x) * smoothingRate;
       smoothedGazeRef.current.y += (targetGazeY - smoothedGazeRef.current.y) * smoothingRate;
       smoothedGazeRef.current.blink = idleOutput.blink;
 
-      // Run Pre-ASCII Eye Deformation Layer + Sobel Edge Detection
-      buildAnimatedAsciiBuffers(
+      // Run cached Pre-ASCII Eye Deformation Layer + localized Sobel Edge Detection
+      curBuildBuffers(
         cols,
         rows,
         smoothedGazeRef.current.x,
         smoothedGazeRef.current.y,
         smoothedGazeRef.current.blink,
         srcW,
-        srcH
+        srcH,
+        curSettings,
+        curSourceMode
       );
 
       // Clear pure pitch-black background (#000000)
       ctx.fillStyle = '#000000';
       ctx.fillRect(0, 0, targetW, targetH);
 
-      const rampChars = GLYPH_RAMPS[settings.rampId].chars;
+      const rampChars = GLYPH_RAMPS[curSettings.rampId].chars;
       const rampLen = rampChars.length;
 
       const cellW = targetW / cols;
@@ -847,19 +1063,19 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       ctx.textBaseline = 'middle';
       ctx.textAlign = 'center';
 
-      const animAmp = isPlaying && !prefersReducedMotion ? settings.animationIntensity : 0;
+      const animAmp = curIsPlaying && !prefersReducedMotion ? curSettings.animationIntensity : 0;
 
       // Subtle respiratory breathing + cinematic zoom
       const breathPhase =
-        settings.breathingEnabled && isPlaying
+        curSettings.breathingEnabled && curIsPlaying
           ? Math.sin(t * 1.42) * 0.55 + Math.sin(t * 0.71) * 0.3
           : 0;
       const breathZoom = breathPhase * animAmp * 0.012;
       const driftZoom =
-        settings.cinematicZoomDrift && isPlaying && !prefersReducedMotion
+        curSettings.cinematicZoomDrift && curIsPlaying && !prefersReducedMotion
           ? 0.035 * Math.sin(t * 0.3) + 0.015 * Math.cos(t * 0.17)
           : 0;
-      const totalZoom = Math.max(0.55, settings.zoomLevel + driftZoom + breathZoom);
+      const totalZoom = Math.max(0.55, curSettings.zoomLevel + driftZoom + breathZoom);
 
       // Very subtle head micro-posture coupled gently (~12%) to gaze direction so the portrait feels organically alive
       const headParallaxX = -smoothedGazeRef.current.x * 0.0045 * Math.min(1.2, animAmp + 0.3);
@@ -881,7 +1097,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
       const activePointerX = (pState.touchActive ? pState.touchX : pState.mouseX) * dpr;
       const activePointerY = (pState.touchActive ? pState.touchY : pState.mouseY) * dpr;
       const isPointerInteracting = pState.touchActive || pState.mouseActive;
-      const mouseRadiusScaled = settings.mouseRadius * dpr;
+      const mouseRadiusScaled = curSettings.mouseRadius * dpr;
       const mouseRadiusSq = mouseRadiusScaled * mouseRadiusScaled;
       const shockElapsed = now * 0.001 - pState.shockwaveTime;
 
@@ -905,7 +1121,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
           let v = (ny - 0.5) / totalZoom + 0.5 + headParallaxY;
 
           // Subtle lower-third chest/shoulder breathing expansion
-          if (settings.breathingEnabled && ny > 0.65 && animAmp > 0.01) {
+          if (curSettings.breathingEnabled && ny > 0.65 && animAmp > 0.01) {
             const chestWeight = (ny - 0.65) / 0.35;
             v += breathPhase * animAmp * 0.007 * chestWeight;
             u += (nx - 0.5) * breathPhase * animAmp * 0.006 * chestWeight;
@@ -948,9 +1164,9 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
 
           // Ensure pure black background areas in Auto Remove mode produce zero visible ASCII characters
           if (
-            sourceMode === 'portrait' &&
+            curSourceMode === 'portrait' &&
             preprocessedRef.current &&
-            settings.backgroundMode === 'auto_remove' &&
+            curSettings.backgroundMode === 'auto_remove' &&
             cellSubjectAlpha < 0.06
           ) {
             dispX[idx] *= 0.85;
@@ -960,7 +1176,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
             continue;
           }
 
-          if ((sourceMode === 'webcam' || sourceMode === 'video') && isPlaying) {
+          if ((curSourceMode === 'webcam' || curSourceMode === 'video') && curIsPlaying) {
             const deltaLum = rawLum - prevLumBuf[idx];
             prevLumBuf[idx] = rawLum;
             if (Math.abs(deltaLum) > 0.08) {
@@ -970,17 +1186,15 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
           }
 
           // Enhance facial feature detail & tonal separation while keeping background areas clean
-          const effectiveContrast = settings.contrast * (0.94 + cellFacePriority * 0.14);
-          const effectiveEdgeBoost = settings.edgeSharpness * (0.22 + cellFacePriority * 0.16);
+          const effectiveContrast = curSettings.contrast * (0.94 + cellFacePriority * 0.14);
+          const effectiveEdgeBoost = curSettings.edgeSharpness * (0.22 + cellFacePriority * 0.16);
 
-          let lum = Math.pow(Math.max(0, rawLum), settings.gamma);
-          lum = (lum - 0.5) * effectiveContrast + 0.5 + settings.brightness;
+          let lum = Math.pow(Math.max(0, rawLum), curSettings.gamma);
+          lum = (lum - 0.5) * effectiveContrast + 0.5 + curSettings.brightness;
           lum += eMag * effectiveEdgeBoost;
 
-          // Slightly lower black-point floor on core facial features (eyes,beard,hair) so fine dark details survive,
-          // and slightly higher black-point floor on non-face areas to eliminate stray background noise
           const adaptiveBlackPoint =
-            settings.blackPointThreshold * (1.12 - cellFacePriority * 0.28);
+            curSettings.blackPointThreshold * (1.12 - cellFacePriority * 0.28);
 
           if (lum <= adaptiveBlackPoint) {
             dispX[idx] *= 0.88;
@@ -995,7 +1209,6 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
             Math.max(0.01, 1.0 - adaptiveBlackPoint);
           normLum = Math.max(0, Math.min(1, normLum));
 
-          // Stabilize character shimmer on high-detail facial features (eyes, glasses, lips) to reduce unwanted visual flickering
           const shimmerStability = 1.0 - cellFacePriority * 0.55;
           const shimmerWave =
             fastNoise2D(col * 0.16 + t * 1.3, row * 0.16 - t * 0.9) *
@@ -1004,20 +1217,19 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
             shimmerStability;
           const animatedLum = Math.max(0.01, Math.min(0.999, normLum + shimmerWave));
 
-          // Optional particle displacement (kept gentle and disabled near the eye sockets so iris tracking stays crystal clear)
           let vx = velX[idx];
           let vy = velY[idx];
           let dx = dispX[idx];
           let dy = dispY[idx];
 
-          if (isPointerInteracting && settings.mouseForce > 0) {
+          if (isPointerInteracting && curSettings.mouseForce > 0) {
             const mdx = basePx + dx - activePointerX;
             const mdy = basePy + dy - activePointerY;
             const distSq = mdx * mdx + mdy * mdy;
             if (distSq < mouseRadiusSq && distSq > 0.01) {
               const dist = Math.sqrt(distSq);
               const falloff = Math.pow(1.0 - dist / mouseRadiusScaled, 1.8);
-              const push = falloff * settings.mouseForce * 1.45 * dpr;
+              const push = falloff * curSettings.mouseForce * 1.45 * dpr;
               const nxDir = mdx / dist;
               const nyDir = mdy / dist;
               vx += nxDir * push + pState.mouseVx * falloff * 0.12;
@@ -1063,7 +1275,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
             const kIdx = Math.floor((idx + now * 0.04) % kineticPool.length);
             glyph = kineticPool[kIdx];
           } else if (
-            settings.edgeGlyphRouting &&
+            curSettings.edgeGlyphRouting &&
             eMag > 0.34 &&
             animatedLum > 0.14 &&
             animatedLum < 0.78
@@ -1131,8 +1343,28 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
         fpsTrackRef.current.frames = 0;
         fpsTrackRef.current.lastReport = now;
 
-        if (onStatsUpdate) {
-          onStatsUpdate({
+        // Adaptive device performance scaling: gently step down grid density on slower hardware (< 42 FPS)
+        if (currentFps < 42) {
+          lowFpsStreakRef.current++;
+          highFpsStreakRef.current = 0;
+          if (lowFpsStreakRef.current >= 2 && perfScaleRef.current > 0.76) {
+            perfScaleRef.current = Math.max(0.76, Number((perfScaleRef.current - 0.06).toFixed(2)));
+            lowFpsStreakRef.current = 0;
+          }
+        } else if (currentFps >= 57) {
+          highFpsStreakRef.current++;
+          lowFpsStreakRef.current = 0;
+          if (highFpsStreakRef.current >= 6 && perfScaleRef.current < 1.0) {
+            perfScaleRef.current = Math.min(1.0, Number((perfScaleRef.current + 0.04).toFixed(2)));
+            highFpsStreakRef.current = 0;
+          }
+        } else {
+          lowFpsStreakRef.current = 0;
+          highFpsStreakRef.current = 0;
+        }
+
+        if (curOnStatsUpdate) {
+          curOnStatsUpdate({
             activeGlyphs: activeGlyphCount,
             gridSpec: `${cols} × ${rows}`,
             fps: currentFps,
@@ -1146,21 +1378,7 @@ export const AsciiPortraitCanvas: React.FC<AsciiPortraitCanvasProps> = ({
 
     animationFrameId = requestAnimationFrame(renderLoop);
     return () => cancelAnimationFrame(animationFrameId);
-  }, [
-    sourceMode,
-    isPlaying,
-    settings,
-    imageSource,
-    videoElement,
-    cameraTracker,
-    tiltTracker,
-    isCameraTrackingActive,
-    isTiltTrackingActive,
-    cacheHighResPortraitSource,
-    buildAnimatedAsciiBuffers,
-    onStatsUpdate,
-    canvasRef,
-  ]);
+  }, [canvasRef]);
 
   // Unified Pointer Events for Desktop Mouse, Single-Finger Mobile Touch Gaze, and Two-Finger Pinch-to-Zoom
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
