@@ -1,0 +1,6 @@
+{
+  "name": "Living ASCII Portrait Studio",
+  "description": "Privacy-first cinematic ASCII portrait studio with local browser eye tracking, facial kinematics, and real-time motion rendering.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": []
+}
